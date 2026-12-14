@@ -98,7 +98,8 @@ function fromJson(text, file, defaultPrefix) {
       profiles: Array.isArray(x.profiles) ? x.profiles.filter(p => p && typeof p === 'object').slice(0, 50).map(p => ({
         name: String(p.name || '').slice(0, 60),
         mgo_code: p.mgo_code ? String(p.mgo_code).slice(0, 60) : null,
-        links: Array.isArray(p.links) ? p.links.map(String).filter(Boolean).slice(0, 10).map(l => l.slice(0, 500)) : [],
+        // keep just the link if invite text came along with it
+        links: Array.isArray(p.links) ? p.links.map(l => { const s = String(l || ''); const m = s.match(/https?:\/\/[^\s<>"'`]+/i); return (m ? m[0].replace(/[)\].,;:!?'"]+$/, '') : s.trim()).slice(0, 500); }).filter(Boolean).slice(0, 10) : [],
         avatar: typeof p.avatar === 'string' && /^(https:|data:image\/)/.test(p.avatar) ? p.avatar.slice(0, 600) : null,
         notes: p.notes ? String(p.notes).slice(0, 1000) : null,
       })) : [],

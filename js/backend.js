@@ -65,13 +65,15 @@ class DemoBackend {
     const t2 = mk('Tycoon2', IGO_CONFIG.bundleBase + '2', 'tycoon-cheer', 20 * h, 3);
     const t3 = mk('Tycoon3', IGO_CONFIG.bundleBase + '3', 'tycoon-scheme', 19 * h, 2);
     t2.folder = t3.folder = 'Main';
+    const witty = mk('WittyOtter', IGO_CONFIG.bundleBase + 'k3x9', 'tycoon-cheer', 1 * h, 1);
+    [t2, t3].forEach(a => { a.installed_version = '1.82.0'; a.installed_build_at = new Date(now - 72 * h).toISOString(); });
+    witty.installed_version = '1.83.0'; witty.installed_build_at = new Date(now - 6 * h).toISOString();
     return {
       user: null,
       simulate: true,
       groups: [],
       apps: [
-        t2, t3,
-        mk('WittyOtter', IGO_CONFIG.bundleBase + 'k3x9', 'tycoon-cheer', 1 * h, 1),
+        t2, t3, witty,
         mk('LuckyPanda482', IGO_CONFIG.bundleBase + 'q7ma', 'tycoon-scheme', null, 0),
       ],
       profiles: [
@@ -79,7 +81,10 @@ class DemoBackend {
         { id: uuid(), app_id: t2.id, name: 'Alt account', mgo_code: 'MGO-3XP4L', links: [], avatar: null, notes: 'Daily dice friend', sort_order: 2, created_at: new Date(now - 19 * h).toISOString() },
       ],
       jobs: [],
-      builds: [{ user_id: 'demo', build_id: 'demo-build', name: 'Tycoon Mod', bundle_id: IGO_CONFIG.bundlePrefix + IGO_CONFIG.bundleBase + '1', uploaded_at: new Date(now - 6 * h).toISOString() }],
+      builds: [
+        { user_id: 'demo', build_id: 'demo-build', name: 'Tycoon Mod', version: '1.83.0', bundle_id: IGO_CONFIG.bundlePrefix + IGO_CONFIG.bundleBase + '1', uploaded_at: new Date(now - 6 * h).toISOString() },
+        { user_id: 'demo', build_id: 'demo-build-old', name: 'Tycoon Mod', version: '1.82.0', bundle_id: IGO_CONFIG.bundlePrefix + IGO_CONFIG.bundleBase + '1', uploaded_at: new Date(now - 72 * h).toISOString() },
+      ],
       links: [],
     };
   }
@@ -228,6 +233,7 @@ class DemoBackend {
   async clearFinished() { this.db.jobs = this.db.jobs.filter(j => ACTIVE.includes(j.status)); this.emit(); }
 
   async latestBuild() { return this.db.builds.slice().sort((a, b) => b.uploaded_at.localeCompare(a.uploaded_at))[0] || null; }
+  async listBuilds() { return this.db.builds.slice().sort((a, b) => b.uploaded_at.localeCompare(a.uploaded_at)).slice(0, 30); }
 
   async uploadIcon(file) { return blobToDataUrl(await resizeIcon(file, 160)); }
 
@@ -255,7 +261,8 @@ class DemoBackend {
           : { status: 'signed', itms_url: 'itms-services://?action=download-manifest&url=https%3A%2F%2Fexample.invalid%2Fdemo%2F' + signing.id, finished_at: nowIso() });
         if (!fail) {
           const a = this.db.apps.find(x => x.id === signing.app_id);
-          if (a) { a.last_installed_at = nowIso(); a.installs = (a.installs || 0) + 1; }
+          const b = this.db.builds.slice().sort((x, y) => y.uploaded_at.localeCompare(x.uploaded_at))[0];
+          if (a) Object.assign(a, { last_installed_at: nowIso(), installs: (a.installs || 0) + 1, installed_version: b?.version || null, installed_build_at: b?.uploaded_at || null });
         }
         delete signing._doneAt;
         this.emit();
@@ -366,6 +373,7 @@ class SupaBackend {
     const rows = this.ok(await this.sb.from('builds').select('*').order('uploaded_at', { ascending: false }).limit(1));
     return rows[0] || null;
   }
+  async listBuilds() { return this.ok(await this.sb.from('builds').select('*').order('uploaded_at', { ascending: false }).limit(30)); }
 
   async uploadIcon(file) {
     const user = await this.getUser();

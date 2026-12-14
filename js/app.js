@@ -43,7 +43,7 @@ const S = {
   allApps: [],     // every app you can see
   groups: [], space: prefs.space || 'personal', schemaOk: true,
   profiles: [],    // game accounts saved on apps (all visible apps)
-  jobs: [], build: null, links: [], jobByApp: new Map(),
+  jobs: [], build: null, builds: [], links: [], jobByApp: new Map(),
   mode: 'normal', // normal | select | edit
   selected: new Set(), filter: '',
   knownApps: null, knownJobs: new Set(), jobStatus: new Map(),
@@ -113,7 +113,37 @@ async function updateMany(ids, patchFor) {
   return ok;
 }
 const fullBundle = a => a.bundle_prefix + a.bundle_suffix;
-const isOutdated = a => !!(S.build && a.last_installed_at && new Date(a.last_installed_at) < new Date(S.build.uploaded_at));
+// Needs update = installed before the newest build was added on the install page
+// (unless the companion recorded that the install already came from that build)
+const isOutdated = a => !!(S.build && a.last_installed_at && new Date(a.last_installed_at) < new Date(S.build.uploaded_at)
+  && !(a.installed_build_at && new Date(a.installed_build_at) >= new Date(S.build.uploaded_at)));
+// ── MOD versions (the companion reads them off the install page) ──
+const fmtDay = iso => (iso ? new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '');
+const curVersion = () => S.build?.version || null;
+// the version an app is on: recorded at install, else worked out from which build was current when it was installed
+function appVersion(a) {
+  if (!a.last_installed_at) return null;
+  if (a.installed_version) return a.installed_version;
+  const t = new Date(a.last_installed_at);
+  const b = S.builds.find(x => new Date(x.uploaded_at) <= t);
+  return b?.version || null;
+}
+function appBuildAt(a) {
+  if (a.installed_build_at) return a.installed_build_at;
+  if (!a.last_installed_at) return null;
+  const t = new Date(a.last_installed_at);
+  return S.builds.find(x => new Date(x.uploaded_at) <= t)?.uploaded_at || null;
+}
+// Pull the link out of pasted text ("Play MONOPOLY GO! with me! Download it here: https://mply.io/Wv…" → the link)
+function extractLinks(text) {
+  const s = String(text || '');
+  const trim = u => u.replace(/[)\].,;:!?'"»”’>]+$/u, '');
+  const full = (s.match(/https?:\/\/[^\s<>"'`]+/gi) || []).map(trim);
+  if (full.length) return [...new Set(full)];
+  const bare = (s.match(/\b(?:[a-z0-9-]+\.)+[a-z]{2,}\/[^\s<>"'`]*/gi) || []).map(trim);
+  return [...new Set(bare)];
+}
+const cleanLink = v => { const l = extractLinks(v); return l.length ? l[0] : String(v || '').trim(); };
 const neverInstalled = a => !a.last_installed_at;
 const takenSuffixes = (exceptId) => new Set(S.apps.filter(a => a.id !== exceptId).map(a => a.bundle_suffix.toLowerCase()));
 
@@ -328,10 +358,10 @@ function scheduleRefresh() { clearTimeout(refreshT); refreshT = setTimeout(refre
 async function refresh() {
   if (!S.user) return;
   try {
-    const [apps, jobs, build, groups, profiles] = await Promise.all([S.be.listApps(), S.be.listJobs(), S.be.latestBuild(),
+    const [apps, jobs, builds, groups, profiles] = await Promise.all([S.be.listApps(), S.be.listJobs(), S.be.listBuilds(),
       S.schemaOk ? S.be.listGroups().catch(() => S.groups) : Promise.resolve([]),
       S.schemaOk ? S.be.listProfiles().catch(() => S.profiles) : Promise.resolve([])]);
-    S.allApps = apps; S.jobs = jobs; S.build = build; S.groups = groups || []; S.profiles = profiles || [];
+    S.allApps = apps; S.jobs = jobs; S.builds = builds || []; S.build = S.builds[0] || null; S.groups = groups || []; S.profiles = profiles || [];
   } catch (e) {
     notify('Sync problem: ' + e.message, { type: 'error' });
     return;
@@ -409,8 +439,9 @@ function buildHome() {
   R.dockCreate = sys('sys-create', '＋', 'Create', openCreate);
   R.dockQueue = sys('sys-queue', [h('img', { src: GIF, alt: '' }), R.qBar], 'Queue', openQueue);
   R.dockUpdates = sys('sys-updates', '⤓', 'Updates', openUpdates);
+  R.dockProfiles = sys('sys-profiles', '👥', 'Profiles', openProfiles);
   R.dockSettings = sys('sys-settings', '⚙︎', 'Settings', openSettings);
-  R.dock = h('div', { class: 'dock' }, R.dockCreate, R.dockQueue, R.dockUpdates, R.dockSettings);
+  R.dock = h('div', { class: 'dock' }, R.dockCreate, R.dockQueue, R.dockUpdates, R.dockProfiles, R.dockSettings);
   R.actionbar = h('div', { class: 'actionbar hidden' });
 
   R.home = h('div', { class: 'home enter', id: 'home' },
@@ -455,12 +486,12 @@ function renderWidget() {
     w.classList.add('warn');
     kicker = 'Update available';
     title = `${outdated.length} app${outdated.length > 1 ? 's need' : ' needs'} updating`;
-    sub = `New build added ${relTime(S.build.uploaded_at)} · tap to update`;
+    sub = `${curVersion() ? 'MOD ' + curVersion() : 'New build'} added ${relTime(S.build.uploaded_at)} · tap to update`;
   } else {
     w.classList.add('ok');
     kicker = 'All set';
     title = S.apps.length ? 'Everything is up to date' : 'Ready when you are';
-    sub = S.build ? `Current build added ${relTime(S.build.uploaded_at)}` : 'Link the companion to track new builds';
+    sub = S.build ? `${curVersion() ? 'MOD ' + curVersion() : 'Current build'} added ${relTime(S.build.uploaded_at)}` : 'Link the companion to track new builds';
   }
   w.replaceChildren(
     h('img', { class: 'w-gif', src: GIF, alt: '', style: st.active ? '' : 'filter:saturate(.7)' }),
@@ -509,9 +540,19 @@ function appTile(a, { st = stats(), isNew = false, delay = null, inFolder = fals
       }
       openDetail(a.id); // also in jiggle mode: tap an app to edit it
     },
-  }, wrap, h('div', { class: 'label', text: a.name }));
+  }, wrap, h('div', { class: 'label', text: a.name }), verTag(a, j));
   attachPress(el, { key: 'a:' + a.id, app: a }, getCtx || homeCtx);
   return el;
+}
+// under the name: the MOD version it's on, or an orange "Update" when a newer build was added
+function verTag(a, j = S.jobByApp.get(a.id)) {
+  if (j && ACTIVE.includes(j.status)) return null;
+  if (isOutdated(a)) {
+    const v = appVersion(a), nv = curVersion();
+    return h('div', { class: 'ver upd', title: `Installed ${v || 'an older build'} · ${nv ? 'MOD ' + nv : 'a new build'} was added ${relTime(S.build.uploaded_at)}`, text: 'Update' });
+  }
+  const v = appVersion(a);
+  return v ? h('div', { class: 'ver', title: `MOD ${v} · installed ${fmtDate(a.last_installed_at)}`, text: v }) : null;
 }
 
 // A folder on the home screen: mini icons, a badge for apps needing an update
@@ -924,6 +965,13 @@ function openFolder(name, { rename = false } = {}) {
   };
   layer.addEventListener('click', e => { if (e.target === layer && clickOk()) close(); });
   title.addEventListener('keydown', e => { if (e.key === 'Enter') title.blur(); });
+  // long folder names: shrink the text until the whole name fits
+  const fitTitle = () => {
+    let fs = 26;
+    title.style.fontSize = fs + 'px';
+    while (fs > 13 && title.scrollWidth > title.clientWidth + 1) { fs -= 1; title.style.fontSize = fs + 'px'; }
+  };
+  title.addEventListener('input', fitTitle);
   title.addEventListener('change', async () => {
     const v = title.value.trim();
     if (!validFolder(v) || v === cur) { title.value = cur; return; }
@@ -987,6 +1035,8 @@ function openFolder(name, { rename = false } = {}) {
   $('.screen').append(layer);
   S.live.add(render);
   render();
+  fitTitle();
+  title.addEventListener('blur', () => setTimeout(fitTitle, 0));
   if (rename) setTimeout(() => { title.focus(); title.select(); }, 350);
 }
 
@@ -1368,9 +1418,18 @@ function openDetail(id) {
         h('div', { class: 'mono', text: fullBundle(a) }),
         h('div', { class: 'detail-stats' },
           h('div', {}, h('b', { text: a.last_installed_at ? relTime(a.last_installed_at) : 'Never' }), h('span', { text: 'Installed' })),
+          h('div', {}, h('b', { text: appVersion(a) || '—' }), h('span', { text: 'Version' })),
           h('div', {}, h('b', { text: String(a.installs || 0) }), h('span', { text: 'Installs' })),
           h('div', {}, h('b', { text: status, style: status === 'Needs update' ? 'color:var(--orange)' : status === 'Up to date' ? 'color:var(--green)' : '' }), h('span', { text: 'Status' })))),
       action,
+      (() => {
+        const v = appVersion(a), bAt = appBuildAt(a), out = isOutdated(a);
+        const line = (k, val, cls = '') => h('div', { class: 'kv' }, h('span', { text: k }), h('b', { class: cls, text: val }));
+        return h('div', { class: 'group build-info' },
+          line('Last installed', a.last_installed_at ? fmtDate(a.last_installed_at) : 'Never'),
+          a.last_installed_at && line('Installed build', (v ? 'MOD ' + v : 'Unknown version') + (bAt ? ' · added ' + fmtDay(bAt) : '')),
+          S.build && line(out ? 'New build' : 'Current build', (curVersion() ? 'MOD ' + curVersion() : 'Version not read yet') + ' · added ' + fmtDate(S.build.uploaded_at), out ? 'orange' : ''));
+      })(),
       (() => {
         const accts = profilesOf(id);
         return h('div', { class: 'group', style: 'margin-top:14px' },
@@ -1433,7 +1492,7 @@ function openIconSheet(id) {
 // ════════════════════════════════════════════════════════════════
 //  Accounts saved on an app (name, MGO code, game links, picture, notes)
 // ════════════════════════════════════════════════════════════════
-function profileCard(p) {
+function profileCard(p, { app = null } = {}) {
   const links = (p.links || []).filter(Boolean);
   const copyBtn = (text, label) => h('button', { class: 'mini-btn', text: 'Copy', onclick: async e => {
     e.stopPropagation();
@@ -1453,7 +1512,102 @@ function profileCard(p) {
         href ? h('a', { href, target: '_blank', rel: 'noopener noreferrer', text: u }) : h('span', { class: 'grow', text: u }),
         copyBtn(u, 'link'));
     })),
-    p.notes && h('div', { class: 'acct-notes', text: p.notes }));
+    p.notes && h('div', { class: 'acct-notes', text: p.notes }),
+    app && h('button', { class: 'prof-app', title: 'Open the app', onclick: () => openDetail(app.id) },
+      h('img', { src: iconSrc(app.icon), alt: '' }), h('span', { class: 'pa-name', text: app.name }), h('span', { class: 'mono', text: fullBundle(app) })));
+}
+
+// ════════════════════════════════════════════════════════════════
+//  Profiles: every saved game account across your apps, with filters
+// ════════════════════════════════════════════════════════════════
+function openProfiles() {
+  if (needsSchema()) return;
+  const F = Object.assign({ by: 'all', folders: [], apps: [], space: 'current', view: 'apps', q: '' }, prefs.profiles || {});
+  const keep = () => { prefs.profiles = { by: F.by, folders: F.folders, apps: F.apps, space: F.space, view: F.view }; savePrefs(); };
+  const search = h('input', { placeholder: 'Search names, MGO codes, apps', value: '', autocomplete: 'off', spellcheck: false,
+    oninput: () => { F.q = search.value.trim().toLowerCase(); draw(); } });
+  const bySeg = seg([{ label: 'All', value: 'all' }, { label: 'Folders', value: 'folder' }, { label: 'Apps', value: 'apps' }], F.by, v => { F.by = v; keep(); draw(); });
+  const viewSeg = seg([{ label: 'By app', value: 'apps' }, { label: 'One list', value: 'list' }], F.view, v => { F.view = v; keep(); draw(); });
+  const spaceBox = h('div');
+  const pickBox = h('div');
+  const listBox = h('div');
+  const countEl = h('div', { class: 'prof-count' });
+
+  const spaceApps = () => (F.space === 'all' ? S.allApps : F.space === 'current' ? S.apps : S.allApps.filter(a => inSpace(a, F.space)));
+  const NOF = '\u0000none'; // "No folder" chip
+  function shownApps() {
+    let apps = spaceApps().slice().sort(byOrder);
+    if (F.by === 'folder' && F.folders.length) apps = apps.filter(a => F.folders.includes(a.folder || NOF));
+    if (F.by === 'apps' && F.apps.length) apps = apps.filter(a => F.apps.includes(a.id));
+    return apps;
+  }
+  const matches = (p, a) => !F.q || [p.name, p.mgo_code, p.notes, a.name, fullBundle(a), a.folder, ...(p.links || [])].some(x => (x || '').toLowerCase().includes(F.q));
+
+  function drawPickers() {
+    setKids(spaceBox, S.groups.length > 0 && h('div', { class: 'chips', style: 'margin-bottom:8px' },
+      [{ id: 'current', label: `This space (${spaceLabel(S.space)})` }, { id: 'all', label: 'Everywhere' }].map(o =>
+        h('button', { type: 'button', class: 'chip' + (F.space === o.id ? ' on' : ''), text: o.label, onclick: () => { F.space = o.id; keep(); draw(); } }))));
+    const apps = spaceApps();
+    if (F.by === 'folder') {
+      const fs = foldersOf(apps);
+      const opts = [...fs.map(f => ({ v: f, label: '📁 ' + f })), ...(apps.some(a => !a.folder) ? [{ v: NOF, label: 'No folder' }] : [])];
+      setKids(pickBox, opts.length
+        ? h('div', { class: 'chips wrap' }, opts.map(o => h('button', { type: 'button', class: 'chip' + (F.folders.includes(o.v) ? ' on' : ''), text: o.label,
+          onclick: () => { F.folders = F.folders.includes(o.v) ? F.folders.filter(x => x !== o.v) : [...F.folders, o.v]; keep(); draw(); } })))
+        : h('div', { class: 'sub', text: 'No folders yet.' }));
+    } else if (F.by === 'apps') {
+      const withAcc = apps.slice().sort(byOrder).filter(a => profilesOf(a.id).length || F.apps.includes(a.id));
+      setKids(pickBox, withAcc.length
+        ? h('div', { class: 'chips wrap' }, withAcc.map(a => h('button', { type: 'button', class: 'chip app-chip' + (F.apps.includes(a.id) ? ' on' : ''),
+          onclick: () => { F.apps = F.apps.includes(a.id) ? F.apps.filter(x => x !== a.id) : [...F.apps, a.id]; keep(); draw(); } },
+          h('img', { src: iconSrc(a.icon), alt: '' }), h('span', { text: a.name }), h('b', { text: String(profilesOf(a.id).length) }))))
+        : h('div', { class: 'sub', text: 'No apps with accounts yet.' }));
+    } else setKids(pickBox);
+    if ((F.by === 'folder' && F.folders.length) || (F.by === 'apps' && F.apps.length)) {
+      pickBox.append(h('button', { type: 'button', class: 'link-btn', style: 'font-size:13px;margin:4px 2px 0', text: 'Clear filter', onclick: () => { F.folders = []; F.apps = []; keep(); draw(); } }));
+    }
+  }
+
+  function draw() {
+    drawPickers();
+    const apps = shownApps();
+    let total = 0, onApps = 0;
+    const sections = [];
+    const flat = [];
+    for (const a of apps) {
+      const ps = profilesOf(a.id).filter(p => matches(p, a));
+      if (!ps.length) continue;
+      total += ps.length; onApps++;
+      sections.push(h('div', { class: 'prof-sec' },
+        h('div', { class: 'prof-head' },
+          h('img', { src: iconSrc(a.icon), alt: '', onclick: () => openDetail(a.id) }),
+          h('div', { class: 'grow', onclick: () => openDetail(a.id) },
+            h('div', { class: 'ph-name', text: a.name }),
+            h('div', { class: 'mono sub', text: fullBundle(a) + (a.folder ? '  ·  📁 ' + a.folder : '') + (appVersion(a) ? '  ·  ' + appVersion(a) : '') })),
+          h('button', { class: 'mini-btn blue', text: '＋ Add', title: 'Add an account to ' + a.name, onclick: () => openProfileEditor(a.id) })),
+        ps.map(p => profileCard(p))));
+      ps.forEach(p => flat.push(profileCard(p, { app: a })));
+    }
+    countEl.textContent = total ? `${total} account${total > 1 ? 's' : ''} on ${onApps} app${onApps > 1 ? 's' : ''}` : '';
+    const empty = h('div', { class: 'acct-empty' }, h('div', { style: 'font-size:34px', text: '👥' }),
+      h('div', { text: F.q ? 'No accounts match that search.' : S.profiles.length ? 'No accounts in this filter.' : 'No accounts saved yet.' }),
+      h('div', { class: 'sub', text: 'Hold an app on the home screen → ＋ Add account, or open an app → Accounts.' }));
+    setKids(listBox, total ? (F.view === 'list' ? flat : sections) : empty);
+  }
+
+  const s = openSheet({
+    title: 'Profiles', full: true,
+    right: h('button', { class: 'link-btn', text: 'Done', onclick: () => s.close() }),
+    body: h('div', {},
+      h('div', { class: 'field' }, h('span', { text: '🔍' }), search),
+      spaceBox,
+      bySeg, h('div', { style: 'height:8px' }), pickBox,
+      h('div', { class: 'prof-bar' }, countEl, viewSeg),
+      listBox),
+    onClose: () => S.live.delete(draw),
+  });
+  S.live.add(draw);
+  draw();
 }
 
 function openAccounts(appId) {
@@ -1510,7 +1664,31 @@ function openProfileEditor(appId, pid = null) {
   const linksBox = h('div');
   const drawLinks = () => setKids(linksBox,
     P.links.map((u, i) => {
-      const inp = h('input', { value: u, maxlength: 500, placeholder: 'Game link (https://…)', inputmode: 'url', autocomplete: 'off', spellcheck: false, oninput: () => { P.links[i] = inp.value; } });
+      const inp = h('input', { value: u, maxlength: 2000, placeholder: 'Game link (https://…) or paste the invite text', inputmode: 'url', autocomplete: 'off', spellcheck: false });
+      // pasting "Play MONOPOLY GO! with me! … https://mply.io/…" keeps just the link (several links fill several boxes)
+      inp.addEventListener('paste', e => {
+        const text = e.clipboardData && e.clipboardData.getData('text');
+        const found = extractLinks(text);
+        if (!found.length) return;
+        e.preventDefault();
+        P.links[i] = found[0].slice(0, 500);
+        let slot = i + 1;
+        for (const extra of found.slice(1)) {
+          if (P.links.some(x => cleanLink(x) === extra)) continue;
+          while (slot < P.links.length && P.links[slot].trim()) slot++;
+          if (slot >= 10) break;
+          P.links[slot] = extra.slice(0, 500);
+        }
+        drawLinks();
+        if (found.length > 1) notify(`Added ${found.length} links`, { app: 'Accounts' });
+      });
+      inp.addEventListener('input', () => {
+        const v = inp.value;
+        // typed/dropped text with words around a link → keep the link
+        if (/\s/.test(v.trim()) && extractLinks(v).length) inp.value = cleanLink(v).slice(0, 500);
+        P.links[i] = inp.value;
+      });
+      inp.addEventListener('blur', () => { if (inp.value.trim()) { inp.value = cleanLink(inp.value).slice(0, 500); P.links[i] = inp.value; } });
       return h('div', { class: 'field link-field' }, inp,
         h('button', { type: 'button', class: 'field-btn', text: '✕', title: 'Remove link', onclick: () => { P.links.splice(i, 1); if (!P.links.length) P.links.push(''); drawLinks(); } }));
     }),
@@ -1521,7 +1699,7 @@ function openProfileEditor(appId, pid = null) {
     const row = {
       name: nameIn.value.trim().slice(0, 60),
       mgo_code: codeIn.value.trim().slice(0, 60) || null,
-      links: P.links.map(x => x.trim()).filter(Boolean).slice(0, 10),
+      links: [...new Set(P.links.map(x => cleanLink(x).slice(0, 500)).filter(Boolean))].slice(0, 10),
       avatar: P.avatar,
       notes: notesIn.value.trim().slice(0, 1000) || null,
     };
@@ -1921,7 +2099,8 @@ function openUpdates() {
     return h('div', { class: 'row tap', onclick: () => { if (busy) return; if (chosen.has(a.id)) chosen.delete(a.id); else chosen.add(a.id); render(); } },
       h('img', { src: iconSrc(a.icon), alt: '', style: 'width:40px;height:40px;border-radius:10px;object-fit:cover' }),
       h('div', { class: 'grow' }, h('div', { class: 'title', text: a.name }),
-        h('div', { class: 'sub', text: busy ? (j.status === 'signing' ? 'Signing now…' : 'In the queue') : a.last_installed_at ? `Installed ${relTime(a.last_installed_at)}` : 'Never installed' })),
+        h('div', { class: 'sub', text: busy ? (j.status === 'signing' ? 'Signing now…' : 'In the queue')
+          : a.last_installed_at ? `${appVersion(a) ? appVersion(a) + (isOutdated(a) && curVersion() ? ' → ' + curVersion() : '') + ' · ' : ''}installed ${fmtDate(a.last_installed_at)}` : 'Never installed' })),
       busy ? h('img', { src: GIF, alt: '', style: 'width:30px;height:30px;object-fit:contain' }) : ck);
   };
 
@@ -1940,12 +2119,13 @@ function openUpdates() {
       h('div', { class: 'group' }, h('div', { class: 'row' },
         h('div', { class: 'row-icon', style: 'background:var(--blue)', text: '⤓' }),
         h('div', { class: 'grow' },
-          h('div', { class: 'title', text: S.build ? (S.build.name || 'Current build') : 'No build info yet' }),
-          h('div', { class: 'sub', text: S.build ? `Added ${fmtDate(S.build.uploaded_at)} (${relTime(S.build.uploaded_at)})` : 'The companion reports new builds when it runs on the install page.' })))),
+          h('div', { class: 'title', text: S.build ? (curVersion() ? `MOD ${curVersion()}` : (S.build.name || 'Current build')) : 'No build info yet' }),
+          h('div', { class: 'sub', text: S.build ? `Added on ${fmtDate(S.build.uploaded_at)} (${relTime(S.build.uploaded_at)})` : 'The companion reports new builds when it runs on the install page.' })))),
       outdated.length ? null : h('div', { class: 'group-foot', style: 'margin:-8px 14px 18px', text: S.apps.length ? '🎉 Every installed app is on the current build.' : '' }),
       ...sec('Needs update', outdated, true),
       ...sec('Never installed', never, true),
-      ...sec('Up to date', current, true));
+      ...sec('Up to date', current, true),
+      ...versionHistory());
     go.textContent = chosen.size ? `Install ${chosen.size} selected` : 'Select apps to install';
     go.disabled = !chosen.size;
   };
@@ -1964,6 +2144,30 @@ function openUpdates() {
   });
   S.live.add(render);
   render();
+}
+
+// every build the companion has seen: MOD version + "Added on", and which of your apps are on it
+function versionHistory() {
+  if (!S.builds.length) return [];
+  const onBuild = new Map();
+  for (const a of S.apps) {
+    if (!a.last_installed_at) continue;
+    const at = appBuildAt(a), v = appVersion(a);
+    const b = S.builds.find(x => (at && x.uploaded_at === at) || (v && x.version === v));
+    if (b) onBuild.set(b.build_id, (onBuild.get(b.build_id) || 0) + 1);
+  }
+  return [
+    h('div', { class: 'group-title' }, h('span', { text: 'Version history' })),
+    h('div', { class: 'group' }, S.builds.map((b, i) => {
+      const n = onBuild.get(b.build_id) || 0;
+      return h('div', { class: 'row' },
+        h('div', { class: 'row-icon', style: `background:${i ? 'var(--cell-2)' : 'var(--green)'}`, text: i ? '🕘' : '★' }),
+        h('div', { class: 'grow' },
+          h('div', { class: 'title', text: b.version ? `MOD ${b.version}` : (b.name || 'Build') }),
+          h('div', { class: 'sub', text: `Added on ${fmtDate(b.uploaded_at)}${i ? '' : ' · newest'}` })),
+        h('span', { class: 'sub', style: 'white-space:nowrap', text: n ? `${n} app${n > 1 ? 's' : ''}` : '' }));
+    })),
+  ];
 }
 
 // ════════════════════════════════════════════════════════════════
