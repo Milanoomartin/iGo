@@ -66,13 +66,15 @@ export function bundleFromName(name) {
  */
 export function planBatch({ count, nameMode, nameBase, bundleMode, bundleBase, start, existing }) {
   const takenS = new Set(existing.map(a => a.bundle_suffix.toLowerCase()));
+  const takenN = new Set(existing.map(a => a.name.toLowerCase()));
+  const nameTaken = n => nameMode === 'seq' && takenN.has(`${nameBase}${n}`.toLowerCase());
   const rows = [];
   let n = start;
   for (let i = 0; i < count; i++) {
     let name, suffix;
     if (bundleMode === 'seq' || (bundleMode === 'match' && nameMode === 'seq')) {
       const base = bundleMode === 'seq' ? bundleBase : bundleFromName(nameBase);
-      while (takenS.has((base + n).toLowerCase())) n++;
+      while (takenS.has((base + n).toLowerCase()) || nameTaken(n)) n++;
       suffix = base + n;
       name = nameMode === 'seq' ? `${nameBase}${n}`.slice(0, 40) : guestName();
     } else if (bundleMode === 'match') {
@@ -94,7 +96,7 @@ export function planBatch({ count, nameMode, nameBase, bundleMode, bundleBase, s
 
 // Suggested first number for a sequence: one past the highest used by either the name or bundle base (min 2).
 export function suggestStart(existing, nameBase, bundleBase) {
-  return Math.max(2,
+  return Math.max(1, // start at 1; if that name/bundle already exists, continue after the highest number
     maxNumber(bundleBase, existing.map(a => a.bundle_suffix)) + 1,
     maxNumber(nameBase, existing.map(a => a.name)) + 1);
 }

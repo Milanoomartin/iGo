@@ -6,7 +6,7 @@ import {
   relTime, fmtDate, fmtDur, copyText,
 } from './ui.js';
 
-const VERSION = '1.0.0';
+import { IGO_VERSION as VERSION } from './version.js';
 const GIF = 'assets/loading-dice.gif';
 const PRESETS = [
   { key: 'tycoon-cheer', src: 'assets/icons/tycoon-cheer.webp' },
@@ -165,7 +165,8 @@ function showLock() {
     h('div', { style: 'text-align:center;color:var(--label-3);font-size:12px;margin:10px 0' }, '— or —'),
     google,
     forgot,
-    S.be.demo && h('div', { class: 'lock-note', text: 'Demo mode: nothing leaves this browser. Add your Supabase keys in js/config.js to use real accounts.' }));
+    S.be.demo && h('div', { class: 'lock-note', text: 'Demo mode: nothing leaves this browser. Add your Supabase keys in js/config.js to use real accounts.' }),
+    h('div', { class: 'lock-note', style: 'opacity:.6', text: `iGo ${VERSION}` }));
 
   const lock = h('div', { class: 'lock', id: 'lock' }, dateEl, timeEl,
     h('div', { class: 'lock-brand' }, h('img', { src: PRESETS[0].src, alt: '' }), 'iGo'), card);
@@ -987,7 +988,11 @@ function openSettings() {
       S.be.demo && h('div', { class: 'row' },
         h('div', { class: 'row-icon', style: 'background:var(--orange)', text: '🎲' }),
         h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Demo companion' }), h('div', { class: 'sub', text: 'Pretend-sign queued apps so you can try the queue' })),
-        toggle(S.be.simulating, v => { S.be.simulating = v; S.tickers.forEach(f => f()); }))),
+        toggle(S.be.simulating, v => { S.be.simulating = v; S.tickers.forEach(f => f()); })),
+      h('div', { class: 'row' },
+        h('div', { class: 'row-icon', style: 'background:var(--gray, #8e8e93)', text: 'ℹ︎' }),
+        h('div', { class: 'grow' }, h('div', { class: 'title', text: 'iGo version' }), h('div', { class: 'sub', text: 'iGo Companion shows its own version and whether it matches this one' })),
+        h('b', { text: VERSION, style: 'font-variant-numeric:tabular-nums' }))),
     linksBox,
 
     h('div', { class: 'group-title', text: 'Defaults for new apps' }),
