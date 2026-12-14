@@ -53,24 +53,38 @@ export function maxNumber(base, values) {
   return max;
 }
 
+// The bundle ID that "matches" a name: MonopolyGo1 → monopolygo1 (lowercase, letters/digits/hyphens only)
+export function bundleFromName(name) {
+  return (name || '').toLowerCase().replace(/[^a-z0-9-]/g, '').replace(/^-+/, '').slice(0, 64);
+}
+
 /**
  * Plan a batch of new apps.
- * nameMode: 'guest' | 'seq'   bundleMode: 'random' | 'seq'
- * When both are 'seq' they share the same number (Tycoon5 / monopolygo5).
+ * nameMode: 'guest' | 'seq'   bundleMode: 'seq' | 'random' | 'match'
+ * Numbered names and numbered bundles share the same number (MonopolyGo5 / monopolygo5).
+ * 'match' makes each bundle ID the lowercase version of its name.
  */
 export function planBatch({ count, nameMode, nameBase, bundleMode, bundleBase, start, existing }) {
   const takenS = new Set(existing.map(a => a.bundle_suffix.toLowerCase()));
   const rows = [];
   let n = start;
   for (let i = 0; i < count; i++) {
-    let suffix;
-    if (bundleMode === 'seq') {
-      while (takenS.has((bundleBase + n).toLowerCase())) n++;
-      suffix = bundleBase + n;
+    let name, suffix;
+    if (bundleMode === 'seq' || (bundleMode === 'match' && nameMode === 'seq')) {
+      const base = bundleMode === 'seq' ? bundleBase : bundleFromName(nameBase);
+      while (takenS.has((base + n).toLowerCase())) n++;
+      suffix = base + n;
+      name = nameMode === 'seq' ? `${nameBase}${n}`.slice(0, 40) : guestName();
+    } else if (bundleMode === 'match') {
+      for (let tries = 0; tries < 50; tries++) {
+        name = guestName();
+        suffix = bundleFromName(name);
+        if (validSuffix(suffix) && !takenS.has(suffix.toLowerCase())) break;
+      }
     } else {
       suffix = randomSuffix(bundleBase, takenS);
+      name = nameMode === 'seq' ? `${nameBase}${n}`.slice(0, 40) : guestName();
     }
-    const name = nameMode === 'seq' ? `${nameBase}${n}`.slice(0, 40) : guestName();
     takenS.add(suffix.toLowerCase());
     rows.push({ name, bundle_suffix: suffix });
     n++;

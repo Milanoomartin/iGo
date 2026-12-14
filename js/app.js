@@ -23,7 +23,9 @@ const prefs = Object.assign({
   bundleBase: IGO_CONFIG.bundleBase,
   nameBase: IGO_CONFIG.nameBase,
   customIcons: [],
+  matchBundle: true, // bundle ID follows the app name (MonopolyGo1 → monopolygo1)
 }, (() => { try { return JSON.parse(localStorage.getItem(PREF_KEY)) || {}; } catch { return {}; } })());
+if (prefs.nameBase === 'Tycoon') prefs.nameBase = IGO_CONFIG.nameBase; // old default
 const savePrefs = () => localStorage.setItem(PREF_KEY, JSON.stringify(prefs));
 
 // ── State ───────────────────────────────────────────────────────
@@ -567,6 +569,10 @@ function openDetail(id) {
 
   const name = nameField(a0.name);
   const bundle = bundleField(a0.bundle_suffix, { exceptId: id, onNext: n => { if (/^\D*\d*$/.test(name.input.value)) name.input.value = prefs.nameBase + n; } });
+  // If this app's bundle ID already matches its name, keep them matched while editing the name
+  let linked = a0.bundle_suffix.toLowerCase() === G.bundleFromName(a0.name);
+  name.input.addEventListener('input', () => { if (linked) bundle.input.value = G.bundleFromName(name.input.value); });
+  bundle.input.addEventListener('input', () => { linked = bundle.input.value.toLowerCase() === G.bundleFromName(name.input.value); });
   const saveBtn = h('button', { class: 'btn', text: 'Save Changes', disabled: true });
   const dirty = () => {
     const a = appById(id);
@@ -646,12 +652,31 @@ function openDetail(id) {
 function openCreate() {
   // ── single ──
   let icon = 'preset:' + PRESETS[0].key;
-  const name = nameField(G.guestName());
-  const bundle = bundleField(G.randomSuffix(prefs.bundleBase, takenSuffixes()), { onNext: n => { name.input.value = prefs.nameBase + n; } });
+  const nextN = G.suggestStart(S.apps, prefs.nameBase, prefs.bundleBase);
+  const name = nameField(prefs.matchBundle ? prefs.nameBase + nextN : G.guestName());
+  const bundle = bundleField(prefs.matchBundle ? G.bundleFromName(prefs.nameBase + nextN) : G.randomSuffix(prefs.bundleBase, takenSuffixes()),
+    { onNext: n => { name.input.value = prefs.nameBase + n; if (prefs.matchBundle) bundle.input.value = G.bundleFromName(name.input.value); } });
+  // Bundle ID matches name: typing (or 🎲) in the name fills the bundle ID; typing your own bundle ID switches it off
+  let syncing = false;
+  const sync = () => { if (prefs.matchBundle) { syncing = true; bundle.input.value = G.bundleFromName(name.input.value); bundle.input.dispatchEvent(new Event('input')); syncing = false; } };
+  name.input.addEventListener('input', sync);
+  bundle.input.addEventListener('input', () => {
+    if (syncing || !prefs.matchBundle) return;
+    if (bundle.input.value.toLowerCase() !== G.bundleFromName(name.input.value)) setMatch(false);
+  });
+  const matchToggle = toggle(prefs.matchBundle, v => setMatch(v, true));
+  function setMatch(v, fromToggle) {
+    prefs.matchBundle = v; savePrefs();
+    if (!fromToggle) matchToggle.querySelector('input').checked = v;
+    if (v) sync();
+  }
   const single = h('div', {},
     h('div', { class: 'field-label', text: 'Icon' }), iconPicker(icon, v => { icon = v; }),
     h('div', { class: 'field-label', text: 'App name' }), name.el,
     h('div', { class: 'field-label', text: 'Bundle ID' }), bundle.el,
+    h('div', { class: 'group', style: 'margin-top:8px' }, h('div', { class: 'row' },
+      h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Bundle ID matches name' }), h('div', { class: 'sub', text: `${prefs.nameBase}${nextN} → ${prefs.bundlePrefix}${G.bundleFromName(prefs.nameBase + nextN)}` })),
+      matchToggle)),
     h('div', { class: 'group-foot', style: 'margin:4px 4px 16px', text: '🎲 makes a random one · # continues your number sequence' }),
     h('div', { class: 'btn-row' },
       h('button', { class: 'btn gray', text: 'Create', onclick: () => createSingle(false) }),
@@ -671,9 +696,14 @@ function openCreate() {
   }
 
   // ── bulk ──
-  const B = { count: 5, nameMode: 'guest', bundleMode: 'random', nameBase: prefs.nameBase, bundleBase: prefs.bundleBase, icon: 'mix', start: G.suggestStart(S.apps, prefs.nameBase, prefs.bundleBase), rows: [] };
+  const B = { count: 3, nameMode: 'seq', bundleMode: 'seq', nameBase: prefs.nameBase, bundleBase: prefs.bundleBase, icon: 'mix', start: G.suggestStart(S.apps, prefs.nameBase, prefs.bundleBase), rows: [] };
   const preview = h('div', { class: 'group preview-list' });
-  const nameBaseIn = h('input', { value: B.nameBase, maxlength: 34, oninput: () => { B.nameBase = nameBaseIn.value.trim() || 'App'; autoStart(); replan(); } });
+  const nameBaseIn = h('input', { value: B.nameBase, maxlength: 34, oninput: () => {
+    const wasMatched = B.bundleBase.toLowerCase() === G.bundleFromName(B.nameBase);
+    B.nameBase = nameBaseIn.value.trim() || 'App';
+    if (wasMatched && G.bundleFromName(B.nameBase)) bundleBaseIn.value = B.bundleBase = G.bundleFromName(B.nameBase); // keep the bundle base matching the name base
+    autoStart(); replan();
+  } });
   const bundleBaseIn = h('input', { value: B.bundleBase, class: 'mono', maxlength: 56, oninput: () => { bundleBaseIn.value = cleanSuffix(bundleBaseIn.value, prefs.bundlePrefix); B.bundleBase = bundleBaseIn.value || prefs.bundleBase; autoStart(); replan(); } });
   const startIn = h('input', { type: 'number', min: 0, value: B.start, inputmode: 'numeric', oninput: () => { B.start = Math.max(0, parseInt(startIn.value, 10) || 0); replan(); } });
   const nameBaseRow = h('div', { class: 'field' }, h('span', { class: 'prefix', text: 'Base' }), nameBaseIn, h('span', { class: 'prefix', text: '+ #' }));
@@ -689,6 +719,7 @@ function openCreate() {
   }
   function replan() {
     nameBaseRow.classList.toggle('hidden', B.nameMode !== 'seq');
+    bundleBaseRow.classList.toggle('hidden', B.bundleMode === 'match');
     startRow.classList.toggle('hidden', B.nameMode !== 'seq' && B.bundleMode !== 'seq');
     B.rows = G.planBatch({ count: B.count, nameMode: B.nameMode, nameBase: B.nameBase, bundleMode: B.bundleMode, bundleBase: B.bundleBase, start: B.start, existing: S.apps })
       .map((r, i) => ({ ...r, icon: pickIcon(i) }));
@@ -716,14 +747,15 @@ function openCreate() {
     }
   }
 
+  const bundleBaseRow = h('div', { class: 'field' }, h('span', { class: 'prefix', text: prefs.bundlePrefix }), bundleBaseIn, h('span', { class: 'prefix', text: '+ …' }));
   const bulk = h('div', { class: 'hidden' },
     h('div', { class: 'group' }, h('div', { class: 'row' }, h('div', { class: 'grow title', text: 'How many' }), stepper(B.count, 1, 50, v => { B.count = v; replan(); }))),
     h('div', { class: 'field-label', text: 'Names' }),
-    seg([{ label: 'Guest names', value: 'guest' }, { label: 'Numbered', value: 'seq' }], B.nameMode, v => { B.nameMode = v; replan(); }),
+    seg([{ label: 'Numbered', value: 'seq' }, { label: 'Guest names', value: 'guest' }], B.nameMode, v => { B.nameMode = v; replan(); }),
     nameBaseRow,
     h('div', { class: 'field-label', text: 'Bundle IDs' }),
-    seg([{ label: 'Random', value: 'random' }, { label: 'Numbered', value: 'seq' }], B.bundleMode, v => { B.bundleMode = v; replan(); }),
-    h('div', { class: 'field' }, h('span', { class: 'prefix', text: prefs.bundlePrefix }), bundleBaseIn, h('span', { class: 'prefix', text: '+ …' })),
+    seg([{ label: 'Numbered', value: 'seq' }, { label: 'Match name', value: 'match' }, { label: 'Random', value: 'random' }], B.bundleMode, v => { B.bundleMode = v; replan(); }),
+    bundleBaseRow,
     startRow,
     h('div', { class: 'field-label', text: 'Icon' }), iconPicker(B.icon, v => { B.icon = v; replan(); }, { allowMix: true }),
     h('div', { class: 'group-title', style: 'margin-top:14px' }, h('span', { text: 'Preview' }), h('button', { class: 'link-btn', text: '🔀 Shuffle', onclick: replan })),
@@ -963,7 +995,7 @@ function openSettings() {
       prefField('Bundle prefix', 'bundlePrefix', true),
       prefField('Bundle base', 'bundleBase', true),
       prefField('Name base', 'nameBase', false)),
-    h('div', { class: 'group-foot', text: `Numbered apps look like ${prefs.nameBase}5 / ${prefs.bundlePrefix}${prefs.bundleBase}5. Random bundle IDs look like ${prefs.bundleBase}k3x9.` }),
+    h('div', { class: 'group-foot', text: `Numbered apps look like ${prefs.nameBase}5 / ${prefs.bundlePrefix}${prefs.bundleBase}5. Random bundle IDs look like ${prefs.bundleBase}k3x9. Keep the bundle base the lowercase of the name base so they match.` }),
 
     h('div', { class: 'group-title', text: 'Your data' }),
     h('div', { class: 'group' },

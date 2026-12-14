@@ -11,5 +11,5 @@ export const IGO_CONFIG = {
   // Defaults for new apps
   bundlePrefix: 'com.scopely.',
   bundleBase: 'monopolygo',
-  nameBase: 'Tycoon',
+  nameBase: 'MonopolyGo',
 };
