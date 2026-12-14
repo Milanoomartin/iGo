@@ -1,0 +1,86 @@
+// Name + bundle ID generators (shared rules with the install page: name ≤ 40 chars, no < > & " ' ; suffix letters/digits/hyphen)
+
+export const NAME_BAD = /[<>&"'\r\n\t]/;
+export const SUFFIX_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
+export const validName = n => !!n && n.length <= 40 && !NAME_BAD.test(n);
+export const validSuffix = s => SUFFIX_RE.test(s || '');
+
+// Guest-style names: Adjective + Animal, sometimes with a number (WittyOtter, ThoughtfulGoat723 …)
+export const ADJ = ['Witty', 'Magical', 'Thoughtful', 'Brave', 'Clever', 'Cheerful', 'Mighty', 'Gentle', 'Lucky', 'Jolly',
+  'Swift', 'Sunny', 'Bold', 'Daring', 'Fancy', 'Happy', 'Curious', 'Fearless', 'Friendly', 'Glorious', 'Graceful',
+  'Humble', 'Kind', 'Lively', 'Loyal', 'Merry', 'Noble', 'Playful', 'Proud', 'Quick', 'Radiant', 'Sassy', 'Shiny',
+  'Silly', 'Sneaky', 'Spunky', 'Sparkly', 'Wise', 'Zesty', 'Cosmic', 'Dapper', 'Fuzzy', 'Golden', 'Rapid'];
+export const ANIMALS = ['Otter', 'Dolphin', 'Goat', 'Panda', 'Fox', 'Tiger', 'Koala', 'Penguin', 'Falcon', 'Badger', 'Beaver',
+  'Bunny', 'Camel', 'Cheetah', 'Eagle', 'Ferret', 'Gecko', 'Giraffe', 'Hedgehog', 'Hippo', 'Jaguar', 'Kitten',
+  'Lemur', 'Lion', 'Llama', 'Lynx', 'Moose', 'Narwhal', 'Owl', 'Parrot', 'Puffin', 'Puppy', 'Raccoon', 'Rhino',
+  'Seal', 'Sloth', 'Squirrel', 'Turtle', 'Walrus', 'Wolf', 'Yak', 'Zebra', 'Alpaca', 'Octopus'];
+
+const rnd = n => Math.floor(Math.random() * n);
+const pick = a => a[rnd(a.length)];
+
+export function randAlnum(len) {
+  const c = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  let s = '';
+  for (let i = 0; i < len; i++) s += c[rnd(c.length)];
+  return s;
+}
+
+export function guestName() {
+  let n = pick(ADJ) + pick(ANIMALS);
+  if (Math.random() < 0.55) n += String(rnd(1000));
+  return n.slice(0, 40);
+}
+
+// base + 3–5 random letters/digits, always containing a letter (so it never looks like a sequence number)
+export function randomSuffix(base, taken = new Set()) {
+  for (let i = 0; i < 300; i++) {
+    const v = randAlnum(3 + rnd(3));
+    if (!/[a-z]/.test(v)) continue;
+    const s = base + v;
+    if (validSuffix(s) && !taken.has(s.toLowerCase())) return s;
+  }
+  return base + 'x' + randAlnum(10);
+}
+
+// Highest trailing number already used with this base (monopolygo7 → 7). 0 if none.
+export function maxNumber(base, values) {
+  let max = 0;
+  const b = (base || '').toLowerCase();
+  for (const v of values) {
+    const m = /^(.*?)(\d+)$/.exec(v || '');
+    if (m && m[1].toLowerCase() === b) max = Math.max(max, parseInt(m[2], 10));
+  }
+  return max;
+}
+
+/**
+ * Plan a batch of new apps.
+ * nameMode: 'guest' | 'seq'   bundleMode: 'random' | 'seq'
+ * When both are 'seq' they share the same number (Tycoon5 / monopolygo5).
+ */
+export function planBatch({ count, nameMode, nameBase, bundleMode, bundleBase, start, existing }) {
+  const takenS = new Set(existing.map(a => a.bundle_suffix.toLowerCase()));
+  const rows = [];
+  let n = start;
+  for (let i = 0; i < count; i++) {
+    let suffix;
+    if (bundleMode === 'seq') {
+      while (takenS.has((bundleBase + n).toLowerCase())) n++;
+      suffix = bundleBase + n;
+    } else {
+      suffix = randomSuffix(bundleBase, takenS);
+    }
+    const name = nameMode === 'seq' ? `${nameBase}${n}`.slice(0, 40) : guestName();
+    takenS.add(suffix.toLowerCase());
+    rows.push({ name, bundle_suffix: suffix });
+    n++;
+  }
+  return rows;
+}
+
+// Suggested first number for a sequence: one past the highest used by either the name or bundle base (min 2).
+export function suggestStart(existing, nameBase, bundleBase) {
+  return Math.max(2,
+    maxNumber(bundleBase, existing.map(a => a.bundle_suffix)) + 1,
+    maxNumber(nameBase, existing.map(a => a.name)) + 1);
+}
