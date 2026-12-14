@@ -2,7 +2,7 @@ import { IGO_CONFIG } from './config.js';
 import { createBackend } from './backend.js';
 import * as G from './gen.js';
 import {
-  $, h, setKids, openSheet, alertBox, confirmBox, notify, confetti, seg, toggle, stepper, onLongPress,
+  $, h, setKids, openSheet, alertBox, confirmBox, notify, confetti, seg, toggle, stepper,
   relTime, fmtDate, fmtDur, copyText,
 } from './ui.js';
 
@@ -42,6 +42,7 @@ const S = {
   apps: [],        // apps in the space you're looking at (Personal or one shared group)
   allApps: [],     // every app you can see
   groups: [], space: prefs.space || 'personal', schemaOk: true,
+  profiles: [],    // game accounts saved on apps (all visible apps)
   jobs: [], build: null, links: [], jobByApp: new Map(),
   mode: 'normal', // normal | select | edit
   selected: new Set(), filter: '',
@@ -63,6 +64,29 @@ const inSpace = (a, space = S.space) => (space === 'personal' || !space ? !a.gro
 const spaceLabel = sp => (!sp || sp === 'personal' ? 'Personal' : (S.groups.find(g => g.id === sp)?.name || 'Group'));
 const foldersOf = apps => [...new Set(apps.map(a => a.folder).filter(Boolean))].sort((a, b) => a.localeCompare(b));
 const validFolder = v => !!v && v.length <= 30 && !/[<>&"'\r\n\t]/.test(v);
+// ── Home-screen order: apps by sort_order; a folder sits where its first app sits ──
+const keyOf = a => (a.sort_order != null ? a.sort_order : Date.parse(a.created_at) / 1000);
+const byOrder = (a, b) => keyOf(a) - keyOf(b) || (a.created_at || '').localeCompare(b.created_at || '') || a.name.localeCompare(b.name, undefined, { numeric: true });
+const folderApps = (name, apps = S.apps) => apps.filter(a => a.folder === name).sort(byOrder);
+// [{ key:'a:<id>', app } | { key:'f:<name>', name, apps }] in home-screen order
+function homeItems(apps = S.apps) {
+  const items = [], folders = new Map();
+  for (const a of apps.slice().sort(byOrder)) {
+    if (!a.folder) items.push({ key: 'a:' + a.id, app: a, k: keyOf(a) });
+    else if (!folders.has(a.folder)) { const f = { key: 'f:' + a.folder, name: a.folder, apps: [], k: keyOf(a) }; folders.set(a.folder, f); items.push(f); }
+    if (a.folder) folders.get(a.folder).apps.push(a);
+  }
+  return items;
+}
+// ── Game accounts saved on an app ──
+const profilesOf = id => S.profiles.filter(p => p.app_id === id).sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0) || (a.created_at || '').localeCompare(b.created_at || ''));
+const safeHref = u => { const s = String(u || '').trim(); if (/^https?:\/\//i.test(s)) return s; if (/^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(s)) return 'https://' + s; return null; };
+const initials = n => (String(n || '?').match(/[A-Za-z0-9]/g) || ['?']).slice(0, 2).join('').toUpperCase();
+function avatarEl(p, size = 44) {
+  return p && p.avatar
+    ? h('img', { class: 'avatar', src: p.avatar, alt: '', style: `width:${size}px;height:${size}px` })
+    : h('div', { class: 'avatar ph', style: `width:${size}px;height:${size}px;font-size:${Math.round(size * .38)}px`, text: initials(p && p.name) });
+}
 function needsSchema() {
   if (S.schemaOk) return false;
   alertBox({ title: 'One more setup step', message: 'Shared groups and folders need the updated database. In Supabase open SQL Editor → New query, paste all of supabase/schema.sql from the new iGo files, press Run, then reload iGo. Your apps are kept.' });
@@ -285,7 +309,8 @@ function leaveHome() {
   S.user = null;
   S.unsub && S.unsub();
   clearInterval(S.linkTimer);
-  S.apps = []; S.allApps = []; S.groups = []; S.jobs = []; S.knownApps = null; S.firstLoad = true; S.jobStatus.clear(); S.mode = 'normal'; S.selected.clear();
+  document.querySelectorAll('.folder-layer,.ctx-layer').forEach(n => n.remove());
+  S.apps = []; S.allApps = []; S.groups = []; S.profiles = []; S.jobs = []; S.knownApps = null; S.firstLoad = true; S.jobStatus.clear(); S.mode = 'normal'; S.selected.clear();
   document.querySelectorAll('.sheet-layer > *').forEach(n => n.remove());
   showLock();
 }
@@ -303,9 +328,10 @@ function scheduleRefresh() { clearTimeout(refreshT); refreshT = setTimeout(refre
 async function refresh() {
   if (!S.user) return;
   try {
-    const [apps, jobs, build, groups] = await Promise.all([S.be.listApps(), S.be.listJobs(), S.be.latestBuild(),
-      S.schemaOk ? S.be.listGroups().catch(() => S.groups) : Promise.resolve([])]);
-    S.allApps = apps; S.jobs = jobs; S.build = build; S.groups = groups || [];
+    const [apps, jobs, build, groups, profiles] = await Promise.all([S.be.listApps(), S.be.listJobs(), S.be.latestBuild(),
+      S.schemaOk ? S.be.listGroups().catch(() => S.groups) : Promise.resolve([]),
+      S.schemaOk ? S.be.listProfiles().catch(() => S.profiles) : Promise.resolve([])]);
+    S.allApps = apps; S.jobs = jobs; S.build = build; S.groups = groups || []; S.profiles = profiles || [];
   } catch (e) {
     notify('Sync problem: ' + e.message, { type: 'error' });
     return;
@@ -454,8 +480,8 @@ function ringSvg(frac) {
 }
 
 // One app icon. inFolder: shown inside an open folder (always opens the app; no select/edit marks)
-function appTile(a, { st = stats(), isNew = false, delay = null, inFolder = false } = {}) {
-  const mode = inFolder ? 'normal' : S.mode;
+function appTile(a, { st = stats(), isNew = false, delay = null, inFolder = false, getCtx = null } = {}) {
+  const mode = inFolder ? (getCtx && getCtx().editing() ? 'edit-folder' : 'normal') : S.mode;
   const j = S.jobByApp.get(a.id);
   const wrap = h('div', { class: 'icon-wrap' }, h('img', { class: 'icon', src: iconSrc(a.icon), alt: '', loading: 'lazy' }));
   if (j && j.status === 'queued') wrap.append(h('div', { class: 'ring queued' }));
@@ -467,28 +493,30 @@ function appTile(a, { st = stats(), isNew = false, delay = null, inFolder = fals
   }
   if (mode === 'edit') wrap.append(h('button', { class: 'minus', text: '−', onclick: e => { e.stopPropagation(); deleteApps([a.id]); } }));
   if (mode === 'select') wrap.append(h('div', { class: 'check' }));
+  const nAcc = profilesOf(a.id).length;
+  if (nAcc && mode !== 'select') wrap.append(h('div', { class: 'acct-dot', title: `${nAcc} saved account${nAcc > 1 ? 's' : ''}`, text: nAcc > 9 ? '9+' : String(nAcc) }));
   const el = h('div', {
     class: 'app' + (isNew ? ' pop' : '') + (mode === 'select' && S.selected.has(a.id) ? ' sel' : ''),
-    'data-id': a.id,
+    'data-id': a.id, 'data-key': 'a:' + a.id,
     style: delay != null ? `animation-delay:${delay}ms` : null,
     onclick: () => {
-      if (mode === 'edit') return;
+      if (!clickOk()) return; // the tap that ended a hold or a drag
       if (mode === 'select') {
         if (S.selected.has(a.id)) S.selected.delete(a.id); else S.selected.add(a.id);
         el.classList.toggle('sel', S.selected.has(a.id));
         renderActionbar();
         return;
       }
-      openDetail(a.id);
+      openDetail(a.id); // also in jiggle mode: tap an app to edit it
     },
   }, wrap, h('div', { class: 'label', text: a.name }));
-  if (!inFolder) onLongPress(el, () => { if (S.mode === 'normal') setMode('edit'); });
+  attachPress(el, { key: 'a:' + a.id, app: a }, getCtx || homeCtx);
   return el;
 }
 
 // A folder on the home screen: mini icons, a badge for apps needing an update
 function folderTile(name, { isNew = false, delay = null } = {}) {
-  const apps = S.apps.filter(a => a.folder === name);
+  const apps = folderApps(name);
   const wrap = h('div', { class: 'icon-wrap' }, h('div', { class: 'folder-icon' }, apps.slice(0, 9).map(a => h('img', { src: iconSrc(a.icon), alt: '' }))));
   const busy = apps.some(a => ACTIVE.includes(S.jobByApp.get(a.id)?.status));
   const outd = apps.filter(a => isOutdated(a) && !ACTIVE.includes(S.jobByApp.get(a.id)?.status)).length;
@@ -501,18 +529,21 @@ function folderTile(name, { isNew = false, delay = null } = {}) {
   const some = apps.some(a => S.selected.has(a.id));
   const el = h('div', {
     class: 'app folder' + (isNew ? ' pop' : '') + (S.mode === 'select' ? (all ? ' sel' : some ? ' part' : '') : ''),
+    'data-key': 'f:' + name,
     style: delay != null ? `animation-delay:${delay}ms` : null,
     onclick: () => {
-      if (S.mode === 'edit') return;
+      if (!clickOk()) return;
       if (S.mode === 'select') { apps.forEach(a => (all ? S.selected.delete(a.id) : S.selected.add(a.id))); renderGrid(); renderActionbar(); return; }
       openFolder(name);
     },
   }, wrap, h('div', { class: 'label', text: name }));
-  onLongPress(el, () => { if (S.mode === 'normal') setMode('edit'); });
+  attachPress(el, { key: 'f:' + name, folder: name }, homeCtx);
   return el;
 }
 
-function renderGrid() {
+function renderGrid({ force = false } = {}) {
+  if (!R.grid) return;
+  if ((D.cur || D.settling) && !force) { D.dirty = true; return; } // don't redraw under a finger that's dragging
   const st = stats();
   const f = S.filter;
   const first = S.knownApps == null;
@@ -522,41 +553,420 @@ function renderGrid() {
   const delay = isNew => (isNew && first ? Math.min(i++ * 30, 600) : null);
   let tiles;
   if (f) { // searching: every match, folders opened up
-    tiles = S.apps.filter(a => a.name.toLowerCase().includes(f) || fullBundle(a).toLowerCase().includes(f) || (a.folder || '').toLowerCase().includes(f))
+    tiles = S.apps.slice().sort(byOrder).filter(a => a.name.toLowerCase().includes(f) || fullBundle(a).toLowerCase().includes(f) || (a.folder || '').toLowerCase().includes(f)
+      || profilesOf(a.id).some(p => (p.name || '').toLowerCase().includes(f) || (p.mgo_code || '').toLowerCase().includes(f)))
       .map(a => { const n = seen(a.id); return appTile(a, { st, isNew: n, delay: delay(n) }); });
   } else {
-    tiles = [
-      ...foldersOf(S.apps).map(name => { const n = seen('folder:' + name); return folderTile(name, { isNew: n, delay: delay(n) }); }),
-      ...S.apps.filter(a => !a.folder).map(a => { const n = seen(a.id); return appTile(a, { st, isNew: n, delay: delay(n) }); }),
-    ];
+    tiles = homeItems().map(it => {
+      const n = seen(it.app ? it.app.id : 'folder:' + it.name);
+      return it.app ? appTile(it.app, { st, isNew: n, delay: delay(n) }) : folderTile(it.name, { isNew: n, delay: delay(n) });
+    });
   }
   R.grid.replaceChildren(...tiles);
   R.empty.classList.toggle('hidden', S.apps.length > 0);
 }
 
+// ════════════════════════════════════════════════════════════════
+//  Hold & drag (like the iPhone home screen)
+//  · hold an icon → menu (accounts + quick actions); keep holding and move → jiggle mode + drag
+//  · in jiggle mode: drag to reorder, drop an app on an app → new folder, on a folder → into it
+//  · inside an open folder: drag to reorder, drag out of the folder → back on the home screen
+// ════════════════════════════════════════════════════════════════
+const D = { cur: null, hold: false, settling: false, dirty: false, noClickUntil: 0 };
+const clickOk = () => Date.now() > D.noClickUntil;
+// stop the page scrolling while a finger is holding / dragging an icon
+document.addEventListener('touchmove', e => { if (D.cur || D.hold) e.preventDefault(); }, { passive: false });
+const buzz = () => { if (navigator.vibrate && navigator.userActivation?.hasBeenActive !== false) navigator.vibrate(10); };
+
+function homeCtx() {
+  return {
+    grid: R.grid, scroller: R.scroll, merge: true,
+    canPress: () => S.mode !== 'select',
+    canDrag: () => !S.filter,
+    editing: () => S.mode === 'edit',
+    enterEdit: () => { S.mode = 'edit'; R.home.classList.add('editing'); R.pill.textContent = 'Done'; R.pill.classList.add('on'); D.dirty = true; },
+    onDrop: (st, mergeKey) => (mergeKey ? mergeOnto(st.item.app, mergeKey) : (st.moved || st.exited) ? reorderHome(st.item) : null),
+  };
+}
+
+function attachPress(el, item, getCtx) {
+  el.addEventListener('contextmenu', e => e.preventDefault());
+  el.addEventListener('pointerdown', e => {
+    if ((e.button && e.button !== 0) || D.cur || e.target.closest('.minus')) return;
+    const ctx = getCtx();
+    if (!ctx.canPress()) return;
+    const sx = e.clientX, sy = e.clientY, pid = e.pointerId;
+    const editing = ctx.editing();
+    let fired = false, menu = null;
+    if (editing) D.hold = true;
+    let timer = editing ? null : setTimeout(() => {
+      timer = null; fired = true; D.hold = true; buzz();
+      menu = openContextMenu(el, item, ctx);
+    }, 480);
+    const move = ev => {
+      if (ev.pointerId !== pid) return;
+      const d = Math.hypot(ev.clientX - sx, ev.clientY - sy);
+      if (timer && d > 8) { done(); return; } // a scroll, not a hold
+      if ((editing && d > 6) || (fired && d > 14)) {
+        if (!ctx.canDrag()) return;
+        if (!S.schemaOk) { done(); if (menu) menu.close(true); needsSchema(); return; }
+        done(true);
+        if (menu) menu.close(true);
+        if (!ctx.editing()) ctx.enterEdit();
+        startDrag(el, ev, ctx, item);
+      }
+    };
+    const up = ev => { if (ev.pointerId !== pid) return; if (fired) D.noClickUntil = Date.now() + 450; done(); };
+    function done(keepHold) {
+      clearTimeout(timer); timer = null;
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+      if (!keepHold) D.hold = false;
+    }
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+  });
+}
+
+function startDrag(el, ev, ctx, item) {
+  const scr = $('.screen'), sr = scr.getBoundingClientRect(), k = sr.width / scr.offsetWidth || 1;
+  const r = el.getBoundingClientRect();
+  const ghost = el.cloneNode(true);
+  ghost.classList.remove('sel', 'part', 'pop', 'ctx-src');
+  ghost.classList.add('drag-ghost');
+  ghost.removeAttribute('style');
+  ghost.querySelectorAll('.minus,.badge,.check,.acct-dot').forEach(n => n.remove());
+  ghost.style.width = r.width / k + 'px';
+  scr.append(ghost);
+  const st = { el, item, ctx, ghost, sr, k, ox: ev.clientX - r.left, oy: ev.clientY - r.top, x: ev.clientX, y: ev.clientY,
+    pid: ev.pointerId, merge: null, mergeCand: null, mergeT: null, pending: null, pendT: null, moved: false, exited: false };
+  D.cur = st; D.hold = true;
+  el.classList.add('drag-src');
+  placeGhost(st);
+  window.addEventListener('pointermove', dragMove, { passive: false });
+  window.addEventListener('pointerup', dragEnd);
+  window.addEventListener('pointercancel', dragEnd);
+  const scroll = () => {
+    if (D.cur !== st) return;
+    const sc = st.ctx.scroller;
+    if (sc) {
+      const b = sc.getBoundingClientRect();
+      const v = st.y < b.top + 60 ? -8 : st.y > b.bottom - 90 ? 8 : 0;
+      if (v) { sc.scrollTop += v; hitTest(st); }
+    }
+    st.raf = requestAnimationFrame(scroll);
+  };
+  st.raf = requestAnimationFrame(scroll);
+}
+const placeGhost = st => {
+  st.ghost.style.left = (st.x - st.ox - st.sr.left) / st.k + 'px';
+  st.ghost.style.top = (st.y - st.oy - st.sr.top) / st.k + 'px';
+};
+function dragMove(ev) {
+  const st = D.cur;
+  if (!st || ev.pointerId !== st.pid) return;
+  ev.preventDefault();
+  st.x = ev.clientX; st.y = ev.clientY;
+  placeGhost(st);
+  if (st.ctx.panel && st.ctx.onExit) {
+    const p = st.ctx.panel.getBoundingClientRect();
+    if (st.x < p.left - 6 || st.x > p.right + 6 || st.y < p.top - 6 || st.y > p.bottom + 6) { st.ctx.onExit(st); return; }
+  }
+  hitTest(st);
+}
+function clearMerge(st) {
+  clearTimeout(st.mergeT); st.mergeT = null; st.mergeCand = null;
+  if (st.merge) { st.merge.classList.remove('merge-target'); st.merge = null; st.ghost.classList.remove('merging'); }
+}
+function hitTest(st) {
+  const { x, y } = st;
+  const kids = [...st.ctx.grid.children].filter(t => t !== st.el && t.dataset.key);
+  let target = null, zone = null;
+  for (const t of kids) {
+    const r = t.getBoundingClientRect();
+    if (x < r.left - 3 || x > r.right + 3 || y < r.top - 10 || y > r.bottom + 10) continue;
+    target = t;
+    const w = t.querySelector('.icon-wrap').getBoundingClientRect(), m = w.width * 0.2;
+    zone = st.ctx.merge && st.item.app && x > w.left + m && x < w.right - m && y > w.top + m && y < w.bottom - m ? 'merge'
+      : x < r.left + r.width / 2 ? 'before' : 'after';
+    break;
+  }
+  if (zone === 'merge') {
+    if (st.mergeCand !== target) {
+      clearMerge(st);
+      st.mergeCand = target;
+      st.mergeT = setTimeout(() => { st.merge = target; target.classList.add('merge-target'); st.ghost.classList.add('merging'); buzz(); }, 260);
+    }
+    clearTimeout(st.pendT); st.pending = null;
+    return;
+  }
+  clearMerge(st);
+  if (!target) { // below / after the last icon: move to the end
+    const last = kids[kids.length - 1];
+    if (!last) return;
+    const r = last.getBoundingClientRect();
+    if (y > r.bottom || (y > r.top && x > r.right)) queueMove(st, last, 'after');
+    return;
+  }
+  queueMove(st, target, zone);
+}
+function queueMove(st, target, zone) {
+  if (zone === 'before' ? target.previousElementSibling === st.el : target.nextElementSibling === st.el) { clearTimeout(st.pendT); st.pending = null; return; }
+  const sig = target.dataset.key + zone;
+  if (st.pending === sig) return;
+  st.pending = sig;
+  clearTimeout(st.pendT);
+  st.pendT = setTimeout(() => { st.pending = null; if (D.cur === st && target.isConnected) flipMove(st, target, zone); }, 110);
+}
+// move the dragged icon's slot and slide the others into place
+function flipMove(st, target, zone) {
+  const grid = st.ctx.grid, kids = [...grid.children];
+  const before = new Map(kids.map(c => [c, c.getBoundingClientRect()]));
+  grid.insertBefore(st.el, zone === 'before' ? target : target.nextSibling);
+  st.moved = true;
+  for (const c of kids) {
+    if (c === st.el) continue;
+    const a = before.get(c), b = c.getBoundingClientRect();
+    const dx = (a.left - b.left) / st.k, dy = (a.top - b.top) / st.k;
+    if (dx || dy) c.animate([{ transform: `translate(${dx}px,${dy}px)` }, { transform: 'none' }], { duration: 260, easing: 'cubic-bezier(.2,.8,.2,1)' });
+  }
+}
+function dragEnd(ev) {
+  const st = D.cur;
+  if (!st || (ev && ev.pointerId !== st.pid)) return;
+  window.removeEventListener('pointermove', dragMove);
+  window.removeEventListener('pointerup', dragEnd);
+  window.removeEventListener('pointercancel', dragEnd);
+  cancelAnimationFrame(st.raf); clearTimeout(st.pendT); clearTimeout(st.mergeT);
+  D.cur = null; D.hold = false; D.settling = true; D.noClickUntil = Date.now() + 400;
+  const merge = st.merge;
+  if (merge) merge.classList.remove('merge-target');
+  // fly the icon into its slot (or into the folder it was dropped on)
+  const dest = (merge || st.el).querySelector('.icon-wrap').getBoundingClientRect();
+  const gw = st.ghost.querySelector('.icon-wrap').getBoundingClientRect();
+  const dx = (dest.left - gw.left) / st.k, dy = (dest.top - gw.top) / st.k;
+  const anim = st.ghost.animate([{ transform: 'scale(1.12)' }, { transform: `translate(${dx}px,${dy}px) scale(${merge ? 0.4 : 1})`, opacity: merge ? 0 : 1 }],
+    { duration: 220, easing: 'cubic-bezier(.2,.8,.2,1)', fill: 'forwards' });
+  const finish = async () => {
+    st.ghost.remove();
+    st.el.classList.remove('drag-src');
+    try { await st.ctx.onDrop(st, merge ? merge.dataset.key : null); }
+    catch (e) { alertBox({ title: 'Could not save that change', message: e.message }); refresh(); }
+    finally {
+      D.settling = false;
+      D.dirty = false;
+      renderHome();
+      S.live.forEach(f => f());
+    }
+  };
+  anim.onfinish = finish;
+}
+
+// Save order / folder changes: show them at once, then write them to the database
+async function saveChanges(changes) {
+  if (!changes.length) return;
+  for (const [id, patch] of changes) { const a = appById(id); if (a) Object.assign(a, patch); }
+  S.apps = S.allApps.filter(a => inSpace(a));
+  if (!D.settling) { renderHome(); S.live.forEach(f => f()); }
+  for (let i = 0; i < changes.length; i += 8) {
+    await Promise.all(changes.slice(i, i + 8).map(([id, patch]) => S.be.updateApp(id, patch)));
+  }
+}
+// where the dragged item landed on the home screen → its new sort_order
+async function reorderHome(item) {
+  const keys = [...R.grid.children].map(c => c.dataset.key).filter(Boolean);
+  const items = new Map(homeItems().map(it => [it.key, it]));
+  const i = keys.indexOf(item.key);
+  if (i < 0) return;
+  const prev = i > 0 ? items.get(keys[i - 1])?.k : null, next = i < keys.length - 1 ? items.get(keys[i + 1])?.k : null;
+  if (prev != null && next != null && !(next - prev > 1e-6)) return renumberHome(keys, item); // no room left between them
+  const nk = prev == null && next == null ? 1 : prev == null ? next - 1 : next == null ? prev + 1 : (prev + next) / 2;
+  const it = items.get(item.key);
+  if (!it) return;
+  await saveChanges(it.app ? [[it.app.id, { sort_order: nk, folder: null }]] : it.apps.map(a => [a.id, { sort_order: keyOf(a) + (nk - it.k) }]));
+}
+async function renumberHome(keys, item) {
+  const items = new Map(homeItems().map(it => [it.key, it]));
+  const changes = [];
+  keys.forEach((key, j) => {
+    const it = items.get(key), nk = (j + 1) * 1024;
+    if (!it) return;
+    if (it.app) changes.push([it.app.id, { sort_order: nk, ...(key === item.key ? { folder: null } : {}) }]);
+    else it.apps.forEach((a, n) => changes.push([a.id, { sort_order: nk + n * 0.01 }]));
+  });
+  await saveChanges(changes);
+}
+// "MilanoA3" + "MilanoA7" → "MilanoA"; otherwise "Folder"
+function suggestFolderName(a, b) {
+  const x = a.replace(/[\s_-]*\d+$/, ''), y = b.replace(/[\s_-]*\d+$/, '');
+  let n = 0;
+  while (n < x.length && n < y.length && x[n].toLowerCase() === y[n].toLowerCase()) n++;
+  const p = x.slice(0, n).replace(/[\s_-]+$/, '').slice(0, 26);
+  return p.length >= 3 ? p : 'Folder';
+}
+function uniqueFolderName(n) {
+  const taken = new Set(foldersOf(S.apps).map(f => f.toLowerCase()));
+  if (!taken.has(n.toLowerCase())) return n;
+  for (let i = 2; ; i++) { const c = `${n.slice(0, 26)} ${i}`; if (!taken.has(c.toLowerCase())) return c; }
+}
+// an app dropped on an app → new folder with both; on a folder → into it (at the end)
+async function mergeOnto(app, targetKey) {
+  if (!app) return;
+  if (targetKey.startsWith('f:')) {
+    const name = targetKey.slice(2);
+    const max = Math.max(...folderApps(name).map(keyOf));
+    await saveChanges([[app.id, { folder: name, sort_order: max + 1 }]]);
+    notify(`Moved ${app.name} into ${name}`, { app: 'Folders', icon: iconSrc(app.icon) });
+    return;
+  }
+  const other = appById(targetKey.slice(2));
+  if (!other || other.id === app.id) return;
+  const name = uniqueFolderName(suggestFolderName(other.name, app.name));
+  await saveChanges([[other.id, { folder: name }], [app.id, { folder: name, sort_order: keyOf(other) + 1e-3 }]]);
+  setTimeout(() => openFolder(name, { rename: true }), 60);
+}
+
+// ── Hold menu: the app's accounts + quick actions ──
+function openContextMenu(el, item, ctx) {
+  const scr = $('.screen'), sr = scr.getBoundingClientRect(), k = sr.width / scr.offsetWidth || 1;
+  const srcWrap = el.querySelector('.icon-wrap');
+  const wr = srcWrap.getBoundingClientRect();
+  const layer = h('div', { class: 'ctx-layer' });
+  const icon = srcWrap.cloneNode(true);
+  icon.querySelectorAll('.minus,.check,.acct-dot').forEach(n => n.remove());
+  icon.className = 'icon-wrap ctx-icon';
+  icon.style.left = (wr.left - sr.left) / k + 'px';
+  icon.style.top = (wr.top - sr.top) / k + 'px';
+  let closed = false;
+  const close = instant => {
+    if (closed) return;
+    closed = true;
+    el.classList.remove('ctx-src');
+    layer.classList.add('out');
+    setTimeout(() => layer.remove(), instant ? 0 : 200);
+  };
+  const act = (label, sym, fn, cls = '') => h('button', { class: 'ctx-act ' + cls, onclick: () => { close(); fn(); } }, h('span', { text: label }), h('span', { class: 'sym', text: sym }));
+  let body;
+  if (item.app) {
+    const a = item.app;
+    const accts = profilesOf(a.id);
+    const j = S.jobByApp.get(a.id);
+    const busy = j && ACTIVE.includes(j.status);
+    body = [
+      h('div', { class: 'ctx-sec' },
+        h('div', { class: 'ctx-title' }, h('b', { text: a.name }), h('span', { text: accts.length ? `${accts.length} account${accts.length > 1 ? 's' : ''}` : 'No accounts yet' })),
+        accts.slice(0, 4).map(p => h('div', { class: 'ctx-acct', onclick: () => { close(); openAccounts(a.id); } },
+          avatarEl(p, 30),
+          h('div', { class: 'grow' }, h('div', { class: 'an', text: p.name || 'Unnamed account' }), p.mgo_code && h('div', { class: 'ac mono', text: p.mgo_code })),
+          p.mgo_code && h('button', { class: 'mini-btn', text: 'Copy', onclick: async e => { e.stopPropagation(); notify(await copyText(p.mgo_code) ? `Copied ${p.mgo_code}` : 'Copy failed', { app: p.name || a.name }); } }))),
+        accts.length > 4 && h('button', { class: 'ctx-more', text: `See all ${accts.length} accounts`, onclick: () => { close(); openAccounts(a.id); } }),
+        h('button', { class: 'ctx-add', onclick: () => { close(); openProfileEditor(a.id); } }, '＋ Add account')),
+      h('div', { class: 'ctx-sec' },
+        accts.length > 0 && act('Accounts', '👤', () => openAccounts(a.id)),
+        act('Edit App', '✎', () => openDetail(a.id)),
+        act('Change Icon', '🖼', () => openIconSheet(a.id)),
+        !busy && act(isOutdated(a) ? 'Update' : a.last_installed_at ? 'Install Again' : 'Install', '⤓', () => enqueue([a.id])),
+        act(a.folder ? 'Folder & Space…' : 'Move to Folder…', '📁', () => openMove([a.id]))),
+      h('div', { class: 'ctx-sec' },
+        !ctx.panel && act('Edit Home Screen', '▦', () => setMode('edit')),
+        act('Delete App', '🗑', () => deleteApps([a.id]), 'red')),
+    ];
+  } else {
+    const name = item.folder, apps = folderApps(name);
+    const outd = apps.filter(isOutdated);
+    body = [h('div', { class: 'ctx-sec' },
+      h('div', { class: 'ctx-title' }, h('b', { text: name }), h('span', { text: `${apps.length} apps` })),
+      act('Open', '▢', () => openFolder(name)),
+      act('Rename', '✎', () => openFolder(name, { rename: true })),
+      outd.length > 0 && act(`Update ${outd.length}`, '↑', () => enqueue(outd.map(x => x.id))),
+      act(`Install all ${apps.length}`, '⤓', () => enqueue(apps.map(x => x.id))),
+      act('Edit Home Screen', '▦', () => setMode('edit')),
+      act('Remove Folder', '⊖', async () => {
+        if (!await confirmBox(`Remove "${name}"?`, 'The apps move back onto the home screen. Nothing is deleted.', 'Remove')) return;
+        await updateMany(apps.map(x => x.id), { folder: null });
+      }, 'red'))];
+  }
+  const menu = h('div', { class: 'ctx-menu' }, body);
+  layer.append(icon, menu);
+  layer.addEventListener('click', e => { if (e.target === layer && clickOk()) close(); });
+  scr.append(layer);
+  el.classList.add('ctx-src');
+  const W = scr.offsetWidth, H = scr.offsetHeight, mw = menu.offsetWidth, mh = menu.offsetHeight;
+  const il = (wr.left - sr.left) / k, it = (wr.top - sr.top) / k, ib = (wr.bottom - sr.top) / k;
+  let top = ib + 14, above = false;
+  if (top + mh > H - 14) { top = it - mh - 14; above = true; }
+  if (top < 14) { top = Math.max(14, H - mh - 14); }
+  menu.style.left = Math.min(Math.max(12, il - 8), W - mw - 12) + 'px';
+  menu.style.top = top + 'px';
+  menu.style.transformOrigin = `${il - parseFloat(menu.style.left) + 30}px ${above ? '100%' : '0'}`;
+  return { close };
+}
+
 // iOS-style open folder: big title (tap to rename), its apps, and one-tap install buttons
-function openFolder(name) {
+function openFolder(name, { rename = false } = {}) {
+  document.querySelectorAll('.folder-layer').forEach(n => n.remove());
   let cur = name;
-  const layer = h('div', { class: 'folder-layer' });
+  let editing = S.mode === 'edit';
+  const layer = h('div', { class: 'folder-layer' + (editing ? ' editing' : '') });
   const title = h('input', { class: 'folder-title', value: name, maxlength: 30, spellcheck: false, title: 'Tap to rename' });
   const grid = h('div', { class: 'grid folder-grid' });
   const actions = h('div', { class: 'folder-actions' });
-  const close = () => { S.live.delete(render); layer.classList.add('out'); setTimeout(() => layer.remove(), 260); };
-  layer.addEventListener('click', e => { if (e.target === layer) close(); });
+  const panel = h('div', { class: 'folder-panel' });
+  let closed = false;
+  const close = instant => {
+    if (closed) return;
+    closed = true;
+    S.live.delete(render);
+    if (instant) { layer.remove(); return; }
+    layer.classList.add('out'); setTimeout(() => layer.remove(), 260);
+  };
+  layer.addEventListener('click', e => { if (e.target === layer && clickOk()) close(); });
   title.addEventListener('keydown', e => { if (e.key === 'Enter') title.blur(); });
   title.addEventListener('change', async () => {
     const v = title.value.trim();
     if (!validFolder(v) || v === cur) { title.value = cur; return; }
-    const ids = S.apps.filter(a => a.folder === cur).map(a => a.id);
+    if (foldersOf(S.apps).some(f => f.toLowerCase() === v.toLowerCase() && f !== cur)) { notify(`There's already a folder called ${v}`, { type: 'error' }); title.value = cur; return; }
+    const ids = folderApps(cur).map(a => a.id);
     cur = v;
     await updateMany(ids, { folder: v });
   });
   const go = async list => { close(); await enqueue(list.map(a => a.id)); openQueue(); };
+  // dragging inside the folder; dragging out of it puts the app back on the home screen
+  const ctx = {
+    grid, panel, scroller: panel, merge: false,
+    canPress: () => true, canDrag: () => true,
+    editing: () => editing,
+    enterEdit: () => { editing = true; layer.classList.add('editing'); },
+    onDrop: st => (st.moved ? reorderFolder(cur) : null),
+    onExit: st => {
+      const a = st.item.app;
+      close(true);
+      a.folder = null; // for now; saved when it's dropped
+      a.sort_order = Math.max(...S.apps.map(keyOf)) + 1;
+      if (S.mode !== 'edit') homeCtx().enterEdit();
+      renderGrid({ force: true });
+      const el = R.grid.querySelector(`[data-key="a:${a.id}"]`);
+      if (!el) return;
+      st.el = el; el.classList.add('drag-src');
+      st.ctx = homeCtx(); st.item = { key: 'a:' + a.id, app: a }; st.moved = true; st.exited = true;
+      hitTest(st);
+    },
+  };
+  // keep the same sort numbers, hand them out in the new order (so the folder stays where it is on the home screen)
+  async function reorderFolder(fname) {
+    const ids = [...grid.children].map(c => c.dataset.key).filter(Boolean).map(k => k.slice(2));
+    const vals = folderApps(fname).map(keyOf).sort((x, y) => x - y);
+    for (let i = 1; i < vals.length; i++) if (vals[i] <= vals[i - 1]) vals[i] = vals[i - 1] + 1e-4;
+    await saveChanges(ids.map((id, i) => [id, { sort_order: vals[i] }]).filter(([id, p]) => keyOf(appById(id)) !== p.sort_order));
+  }
   function render() {
-    const apps = S.apps.filter(a => a.folder === cur);
+    if (D.cur || D.settling) return;
+    const apps = folderApps(cur);
     if (!apps.length) { close(); return; }
     const st = stats();
-    grid.replaceChildren(...apps.map(a => appTile(a, { st, inFolder: true })));
+    grid.replaceChildren(...apps.map(a => appTile(a, { st, inFolder: true, getCtx: () => ctx })));
     const outd = apps.filter(a => isOutdated(a) && !ACTIVE.includes(S.jobByApp.get(a.id)?.status));
     setKids(actions,
       h('div', { class: 'btn-row' },
@@ -566,15 +976,18 @@ function openFolder(name) {
         h('button', { class: 'btn small gray', text: 'Select…', onclick: () => { close(); setMode('select'); S.selected = new Set(apps.map(a => a.id)); renderHome(); } }),
         h('button', { class: 'btn small gray', text: 'Copy to…', onclick: () => openMove(apps.map(a => a.id), { copy: true }) }),
         h('button', { class: 'btn small gray', text: '＋ New', onclick: () => { close(); openCreate({ folder: cur }); } })),
-      h('button', { class: 'link-btn', style: 'display:block;margin:12px auto 0;font-size:13px', text: 'Remove folder (keeps the apps)', onclick: async () => {
+      h('div', { class: 'folder-hint', text: editing ? 'Drag to rearrange · drag out of the folder to take an app out' : 'Hold an app for its accounts · hold and drag to rearrange' }),
+      h('button', { class: 'link-btn', style: 'display:block;margin:8px auto 0;font-size:13px', text: 'Remove folder (keeps the apps)', onclick: async () => {
         if (!await confirmBox(`Remove "${cur}"?`, 'The apps move back onto the home screen. Nothing is deleted.', 'Remove')) return;
         await updateMany(apps.map(a => a.id), { folder: null });
       } }));
   }
-  layer.append(h('div', { class: 'folder-panel' }, title, grid, actions));
+  panel.append(title, grid, actions);
+  layer.append(panel);
   $('.screen').append(layer);
   S.live.add(render);
   render();
+  if (rename) setTimeout(() => { title.focus(); title.select(); }, 350);
 }
 
 // Pick which space the home screen shows
@@ -712,7 +1125,7 @@ function openMove(ids, { copy = false, target = null } = {}) {
     setKids(body,
       modeSeg,
       h('div', { class: 'group-foot', style: 'margin:8px 14px 16px', text: M.copy
-        ? 'Copies get the same names and bundle IDs. Any already saved in that space are skipped. The originals stay where they are.'
+        ? 'Copies get the same names, bundle IDs and saved accounts. Any already saved in that space are skipped. The originals stay where they are.'
         : 'Moving keeps each app\'s install history.' }),
       (spaces.length > 1 || M.copy) && h('div', { class: 'group-title', text: M.copy ? 'Copy into' : 'Space' }),
       (spaces.length > 1 || M.copy) && h('div', { class: 'group' }, spaces.map(sp => opt(M.space === sp.id, sp.label + (sp.id === from ? ' (where they are now)' : ''),
@@ -747,7 +1160,9 @@ function openMove(ids, { copy = false, target = null } = {}) {
         rows.push({ name: a.name, bundle_prefix: a.bundle_prefix, bundle_suffix: a.bundle_suffix, icon: a.icon, group_id: gid, folder: folderFor(a) });
       }
       try {
-        for (let i = 0; i < rows.length; i += 100) await S.be.createApps(rows.slice(i, i + 100));
+        const made = [];
+        for (let i = 0; i < rows.length; i += 100) made.push(...await S.be.createApps(rows.slice(i, i + 100)));
+        await copyProfiles(apps, made);
         s.close();
         await refresh();
         notify(rows.length ? `Copied ${rows.length} into ${spaceLabel(M.space)}${skipped ? ` · ${skipped} already there` : ''}` : 'All of those are already saved there',
@@ -774,6 +1189,19 @@ function openMove(ids, { copy = false, target = null } = {}) {
   });
   S.live.add(render);
   render();
+}
+
+// copies carry their saved accounts along (matched by bundle ID)
+async function copyProfiles(fromApps, newApps) {
+  if (!S.schemaOk || !newApps || !newApps.length) return;
+  const byBundle = new Map(newApps.map(n => [fullBundle(n).toLowerCase(), n.id]));
+  const rows = [];
+  for (const a of fromApps) {
+    const to = byBundle.get(fullBundle(a).toLowerCase());
+    if (!to) continue;
+    profilesOf(a.id).forEach(p => rows.push({ app_id: to, name: p.name || '', mgo_code: p.mgo_code || null, links: p.links || [], avatar: p.avatar || null, notes: p.notes || null, sort_order: p.sort_order }));
+  }
+  if (rows.length) await S.be.createProfiles(rows);
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -934,14 +1362,25 @@ function openDetail(id) {
     }
     setKids(dyn,
       h('div', { class: 'detail-head' },
-        h('img', { src: iconSrc(a.icon), alt: '' }),
+        h('button', { class: 'icon-edit', title: 'Change icon', onclick: () => openIconSheet(id) },
+          h('img', { src: iconSrc(a.icon), alt: '' }), h('span', { text: 'Edit' })),
         h('h2', { text: a.name }),
         h('div', { class: 'mono', text: fullBundle(a) }),
         h('div', { class: 'detail-stats' },
           h('div', {}, h('b', { text: a.last_installed_at ? relTime(a.last_installed_at) : 'Never' }), h('span', { text: 'Installed' })),
           h('div', {}, h('b', { text: String(a.installs || 0) }), h('span', { text: 'Installs' })),
           h('div', {}, h('b', { text: status, style: status === 'Needs update' ? 'color:var(--orange)' : status === 'Up to date' ? 'color:var(--green)' : '' }), h('span', { text: 'Status' })))),
-      action);
+      action,
+      (() => {
+        const accts = profilesOf(id);
+        return h('div', { class: 'group', style: 'margin-top:14px' },
+          h('div', { class: 'row tap', onclick: () => openAccounts(id) },
+            h('div', { class: 'row-icon', style: 'background:var(--green)', text: '👤' }),
+            h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Accounts' }),
+              h('div', { class: 'sub', text: accts.length ? accts.map(p => p.name || p.mgo_code || 'Unnamed').join(' · ') : 'Save the game accounts on this app' })),
+            accts.length > 0 && h('div', { class: 'av-stack' }, accts.slice(0, 3).map(p => avatarEl(p, 26))),
+            h('span', { class: 'chev', text: '›' })));
+      })());
   };
 
   const s = openSheet({
@@ -951,7 +1390,7 @@ function openDetail(id) {
       h('div', { class: 'field-label', text: 'Name' }), name.el,
       h('div', { class: 'field-label', text: 'Bundle ID' }), bundle.el,
       saveBtn,
-      h('div', { class: 'field-label', text: 'Icon' }), picker,
+      h('div', { class: 'field-label', text: 'Icon · tap to change' }), picker,
       h('div', { class: 'field-label', text: 'Organize' }),
       h('div', { class: 'group' },
         h('div', { class: 'row tap', onclick: () => openMove([id]) },
@@ -968,6 +1407,154 @@ function openDetail(id) {
   });
   S.live.add(render);
   render();
+}
+
+// ════════════════════════════════════════════════════════════════
+//  App icon (quick change)
+// ════════════════════════════════════════════════════════════════
+function openIconSheet(id) {
+  const a = appById(id);
+  if (!a) return;
+  const big = h('img', { class: 'icon-big', src: iconSrc(a.icon), alt: '' });
+  const s = openSheet({
+    title: 'App Icon',
+    right: h('button', { class: 'link-btn', text: 'Done', onclick: () => s.close() }),
+    body: h('div', {},
+      h('div', { class: 'icon-preview' }, big, h('div', { class: 'label', text: a.name })),
+      h('div', { class: 'field-label', text: 'Pick one, or ＋ to upload your own' }),
+      iconPicker(a.icon, async v => {
+        big.src = iconSrc(v);
+        try { await S.be.updateApp(id, { icon: v }); await refresh(); notify('Icon updated', { app: a.name, icon: iconSrc(v), type: 'ok' }); }
+        catch (e) { alertBox({ title: 'Could not change the icon', message: e.message }); }
+      })),
+  });
+}
+
+// ════════════════════════════════════════════════════════════════
+//  Accounts saved on an app (name, MGO code, game links, picture, notes)
+// ════════════════════════════════════════════════════════════════
+function profileCard(p) {
+  const links = (p.links || []).filter(Boolean);
+  const copyBtn = (text, label) => h('button', { class: 'mini-btn', text: 'Copy', onclick: async e => {
+    e.stopPropagation();
+    notify(await copyText(text) ? `Copied ${label}` : 'Copy failed', { app: p.name || 'Account' });
+  } });
+  return h('div', { class: 'acct-card' },
+    h('div', { class: 'acct-top' },
+      avatarEl(p, 52),
+      h('div', { class: 'grow' },
+        h('div', { class: 'acct-name', text: p.name || 'Unnamed account' }),
+        p.mgo_code ? h('div', { class: 'acct-code' }, h('span', { class: 'mono', text: p.mgo_code }), copyBtn(p.mgo_code, p.mgo_code)) : h('div', { class: 'sub', text: 'No MGO code' })),
+      h('button', { class: 'mini-btn blue', text: 'Edit', onclick: () => openProfileEditor(p.app_id, p.id) })),
+    links.length > 0 && h('div', { class: 'acct-links' }, links.map(u => {
+      const href = safeHref(u);
+      return h('div', { class: 'acct-link' },
+        h('span', { class: 'lk', text: '🔗' }),
+        href ? h('a', { href, target: '_blank', rel: 'noopener noreferrer', text: u }) : h('span', { class: 'grow', text: u }),
+        copyBtn(u, 'link'));
+    })),
+    p.notes && h('div', { class: 'acct-notes', text: p.notes }));
+}
+
+function openAccounts(appId) {
+  if (needsSchema()) return;
+  const body = h('div');
+  const render = () => {
+    const a = appById(appId);
+    if (!a) { s.close(); return; }
+    const list = profilesOf(appId);
+    setKids(body,
+      h('div', { class: 'acct-head' },
+        h('img', { src: iconSrc(a.icon), alt: '' }),
+        h('div', { class: 'grow' }, h('h2', { text: a.name }), h('div', { class: 'mono sub', text: fullBundle(a) })),
+        h('span', { class: 'acct-count', text: `${list.length} account${list.length === 1 ? '' : 's'}` })),
+      list.length
+        ? list.map(profileCard)
+        : h('div', { class: 'acct-empty' }, h('div', { style: 'font-size:34px', text: '👤' }), h('div', { text: 'No accounts saved on this app yet.' }),
+          h('div', { class: 'sub', text: 'Add each game account you use on it: name, MGO code, game links and a picture.' })),
+      h('button', { class: 'btn', style: 'margin-top:12px', text: '＋ Add account', onclick: () => openProfileEditor(appId) }));
+  };
+  const s = openSheet({
+    title: 'Accounts', full: true,
+    right: h('button', { class: 'link-btn', text: 'Done', onclick: () => s.close() }),
+    body, onClose: () => S.live.delete(render),
+  });
+  S.live.add(render);
+  render();
+}
+
+function openProfileEditor(appId, pid = null) {
+  if (needsSchema()) return;
+  const a = appById(appId);
+  if (!a) return;
+  const p0 = pid ? S.profiles.find(p => p.id === pid) : null;
+  const P = { avatar: p0?.avatar || null, links: [...(p0?.links || [])] };
+  if (!P.links.length) P.links.push('');
+  const nameIn = h('input', { value: p0?.name || '', maxlength: 60, placeholder: 'e.g. Main account', autocomplete: 'off', oninput: () => { if (!P.avatar) drawAv(); } });
+  const codeIn = h('input', { class: 'mono', value: p0?.mgo_code || '', maxlength: 60, placeholder: 'MGO code', autocomplete: 'off', spellcheck: false });
+  const notesIn = h('textarea', { class: 'notes', maxlength: 1000, rows: 3, placeholder: 'Anything else to remember (optional)' });
+  notesIn.value = p0?.notes || '';
+  const file = h('input', { type: 'file', accept: 'image/*', class: 'hidden' });
+  const avBtn = h('button', { type: 'button', class: 'avatar-pick', onclick: () => file.click() });
+  const drawAv = (busy = false) => avBtn.replaceChildren(avatarEl({ name: nameIn.value || '?', avatar: P.avatar }, 86),
+    h('span', { class: 'av-edit', text: busy ? 'Uploading…' : P.avatar ? 'Change photo' : 'Add photo' }));
+  file.addEventListener('change', async () => {
+    const f = file.files && file.files[0];
+    file.value = '';
+    if (!f) return;
+    drawAv(true);
+    try { P.avatar = await S.be.uploadIcon(f); } catch (e) { alertBox({ title: 'Upload failed', message: e.message }); }
+    drawAv();
+  });
+  drawAv();
+  const linksBox = h('div');
+  const drawLinks = () => setKids(linksBox,
+    P.links.map((u, i) => {
+      const inp = h('input', { value: u, maxlength: 500, placeholder: 'Game link (https://…)', inputmode: 'url', autocomplete: 'off', spellcheck: false, oninput: () => { P.links[i] = inp.value; } });
+      return h('div', { class: 'field link-field' }, inp,
+        h('button', { type: 'button', class: 'field-btn', text: '✕', title: 'Remove link', onclick: () => { P.links.splice(i, 1); if (!P.links.length) P.links.push(''); drawLinks(); } }));
+    }),
+    P.links.length < 10 && h('button', { type: 'button', class: 'link-btn add-link', text: '＋ Add another link', onclick: () => { P.links.push(''); drawLinks(); linksBox.querySelectorAll('input')[P.links.length - 1]?.focus(); } }));
+  drawLinks();
+
+  const save = async () => {
+    const row = {
+      name: nameIn.value.trim().slice(0, 60),
+      mgo_code: codeIn.value.trim().slice(0, 60) || null,
+      links: P.links.map(x => x.trim()).filter(Boolean).slice(0, 10),
+      avatar: P.avatar,
+      notes: notesIn.value.trim().slice(0, 1000) || null,
+    };
+    if (!row.name && !row.mgo_code && !row.links.length) return shakeField(nameIn);
+    saveBtn.disabled = true;
+    try {
+      if (pid) await S.be.updateProfile(pid, row);
+      else await S.be.createProfiles([{ app_id: appId, ...row }]);
+      s.close();
+      await refresh();
+      notify(pid ? 'Account saved' : `Added ${row.name || 'account'} to ${a.name}`, { app: 'Accounts', icon: row.avatar || iconSrc(a.icon), type: 'ok' });
+    } catch (e) { alertBox({ title: 'Could not save', message: e.message }); saveBtn.disabled = false; }
+  };
+  const saveBtn = h('button', { class: 'link-btn bold', text: pid ? 'Save' : 'Add', onclick: save });
+  const s = openSheet({
+    title: pid ? 'Edit Account' : 'New Account', full: true,
+    left: h('button', { class: 'link-btn', text: 'Cancel', onclick: () => s.close() }),
+    right: saveBtn,
+    body: h('div', {},
+      h('div', { class: 'acct-for' }, h('img', { src: iconSrc(a.icon), alt: '' }), h('span', { text: a.name })),
+      h('div', { style: 'display:grid;place-items:center;margin:6px 0 4px' }, avBtn, file),
+      h('div', { class: 'field-label', text: 'Account name' }), h('div', { class: 'field' }, nameIn),
+      h('div', { class: 'field-label', text: 'MGO code' }), h('div', { class: 'field' }, codeIn),
+      h('div', { class: 'field-label', text: 'Game links' }), linksBox,
+      h('div', { class: 'field-label', text: 'Notes' }), h('div', { class: 'field' }, notesIn),
+      h('button', { class: 'btn', style: 'margin-top:16px', text: pid ? 'Save Changes' : 'Add Account', onclick: save }),
+      pid && h('button', { class: 'btn red', style: 'margin-top:10px', text: 'Delete Account', onclick: async () => {
+        if (!await confirmBox(`Delete ${p0?.name || 'this account'}?`, `It is removed from ${a.name}. This can't be undone.`, 'Delete', true)) return;
+        try { await S.be.deleteProfile(pid); s.close(); await refresh(); notify('Account deleted', { app: a.name }); }
+        catch (e) { alertBox({ title: 'Could not delete', message: e.message }); }
+      } })),
+  });
+  if (!pid) setTimeout(() => nameIn.focus(), 400);
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -1163,7 +1750,8 @@ function openCreate({ folder: startFolder = null, mode: startMode = 'single' } =
     impGo.disabled = impGoInstall.disabled = !ok;
   }
   async function importNow(install) {
-    const rows = imp.rows.filter((r, i) => !problem(r, i) && r.on).map(r => ({
+    const chosen = imp.rows.filter((r, i) => !problem(r, i) && r.on);
+    const rows = chosen.map(r => ({
       name: r.name, bundle_prefix: r.bundle_prefix, bundle_suffix: r.bundle_suffix,
       icon: r.icon || 'preset:' + PRESETS[0].key, last_installed_at: r.last_installed_at || null, installs: r.installs || 0,
       ...(r.created_at ? { created_at: r.created_at } : {}), ...where(),
@@ -1174,8 +1762,19 @@ function openCreate({ folder: startFolder = null, mode: startMode = 'single' } =
     try {
       const made = [];
       for (let i = 0; i < rows.length; i += 100) made.push(...await S.be.createApps(rows.slice(i, i + 100)));
+      // accounts saved in the file go onto the new apps
+      let nAcc = 0;
+      if (S.schemaOk) {
+        const byBundle = new Map(made.map(m => [fullBundle(m).toLowerCase(), m.id]));
+        const prof = [];
+        chosen.filter(r => r.profiles && r.profiles.length).forEach(r => {
+          const to = byBundle.get((r.bundle_prefix + r.bundle_suffix).toLowerCase());
+          if (to) r.profiles.forEach((p, j) => prof.push({ app_id: to, ...p, sort_order: j + 1 }));
+        });
+        if (prof.length) { await S.be.createProfiles(prof); nAcc = prof.length; }
+      }
       s.close();
-      notify(`Imported ${made.length} app${made.length > 1 ? 's' : ''}`, { app: 'Import', type: 'ok' });
+      notify(`Imported ${made.length} app${made.length > 1 ? 's' : ''}${nAcc ? ` and ${nAcc} account${nAcc > 1 ? 's' : ''}` : ''}`, { app: 'Import', type: 'ok' });
       if (install) { await enqueue(made.map(r => r.id)); openQueue(); } else refresh();
     } catch (e) { alertBox({ title: 'Import failed', message: e.message }); renderImp(); }
   }
@@ -1600,7 +2199,8 @@ function exportJson() {
   const data = {
     igo: 1, exportedAt: new Date().toISOString(),
     space: spaceLabel(S.space),
-    apps: S.apps.map(a => ({ name: a.name, bundle_prefix: a.bundle_prefix, bundle_suffix: a.bundle_suffix, icon: a.icon, folder: a.folder || null, last_installed_at: a.last_installed_at, installs: a.installs, created_at: a.created_at })),
+    apps: S.apps.slice().sort(byOrder).map(a => ({ name: a.name, bundle_prefix: a.bundle_prefix, bundle_suffix: a.bundle_suffix, icon: a.icon, folder: a.folder || null, last_installed_at: a.last_installed_at, installs: a.installs, created_at: a.created_at,
+      profiles: profilesOf(a.id).map(p => ({ name: p.name, mgo_code: p.mgo_code, links: p.links || [], avatar: p.avatar, notes: p.notes })) })),
   };
   const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
   const link = h('a', { href: url, download: `igo-apps-${new Date().toISOString().slice(0, 10)}.json` });

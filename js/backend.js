@@ -55,7 +55,9 @@ class DemoBackend {
 
   seed() {
     const h = 3600e3, now = Date.now();
+    let order = 0;
     const mk = (name, suffix, icon, installedAgo, installs) => ({
+      sort_order: ++order,
       id: uuid(), user_id: 'demo', name, bundle_prefix: IGO_CONFIG.bundlePrefix, bundle_suffix: suffix,
       icon: 'preset:' + icon, last_installed_at: installedAgo == null ? null : new Date(now - installedAgo).toISOString(),
       installs: installs || 0, created_at: new Date(now - 30 * h).toISOString(),
@@ -71,6 +73,10 @@ class DemoBackend {
         t2, t3,
         mk('WittyOtter', IGO_CONFIG.bundleBase + 'k3x9', 'tycoon-cheer', 1 * h, 1),
         mk('LuckyPanda482', IGO_CONFIG.bundleBase + 'q7ma', 'tycoon-scheme', null, 0),
+      ],
+      profiles: [
+        { id: uuid(), app_id: t2.id, name: 'Main account', mgo_code: 'MGO-7K2Q9', links: ['https://mply.io/example-main'], avatar: null, notes: '', sort_order: 1, created_at: new Date(now - 20 * h).toISOString() },
+        { id: uuid(), app_id: t2.id, name: 'Alt account', mgo_code: 'MGO-3XP4L', links: [], avatar: null, notes: 'Daily dice friend', sort_order: 2, created_at: new Date(now - 19 * h).toISOString() },
       ],
       jobs: [],
       builds: [{ user_id: 'demo', build_id: 'demo-build', name: 'Tycoon Mod', bundle_id: IGO_CONFIG.bundlePrefix + IGO_CONFIG.bundleBase + '1', uploaded_at: new Date(now - 6 * h).toISOString() }],
@@ -100,9 +106,10 @@ class DemoBackend {
   async createApps(rows) {
     const taken = new Set(this.db.apps.map(a => this.spaceKey(a)));
     const out = [];
-    for (const r of rows) {
+    const t0 = Date.now() / 1000;
+    for (const [i, r] of rows.entries()) {
       const row = { id: uuid(), user_id: 'demo', installs: 0, last_installed_at: null, created_at: nowIso(), icon: 'preset:tycoon-cheer',
-        group_id: null, folder: null, ...r, bundle_prefix: r.bundle_prefix || IGO_CONFIG.bundlePrefix };
+        group_id: null, folder: null, sort_order: t0 + i * 1e-3, ...r, bundle_prefix: r.bundle_prefix || IGO_CONFIG.bundlePrefix };
       const k = this.spaceKey(row);
       if (taken.has(k)) throw new Error(`Bundle ID ${row.bundle_prefix}${row.bundle_suffix} already exists`);
       taken.add(k);
@@ -122,6 +129,27 @@ class DemoBackend {
     Object.assign(a, patch);
     this.emit();
   }
+
+  // ── Game accounts saved on an app ──
+  async listProfiles() {
+    const ids = new Set((await this.listApps()).map(a => a.id));
+    return (this.db.profiles || []).filter(p => ids.has(p.app_id)).map(p => ({ ...p, links: [...(p.links || [])] }));
+  }
+  async createProfiles(rows) {
+    this.db.profiles = this.db.profiles || [];
+    const t0 = Date.now() / 1000;
+    const out = rows.map((r, i) => ({ id: uuid(), name: '', mgo_code: null, links: [], avatar: null, notes: null, sort_order: t0 + i * 1e-3, created_at: nowIso(), updated_at: nowIso(), ...r }));
+    this.db.profiles.push(...out);
+    this.emit();
+    return out;
+  }
+  async updateProfile(id, patch) {
+    const p = (this.db.profiles || []).find(x => x.id === id);
+    if (!p) throw new Error('That account was deleted');
+    Object.assign(p, patch, { updated_at: nowIso() });
+    this.emit();
+  }
+  async deleteProfile(id) { this.db.profiles = (this.db.profiles || []).filter(p => p.id !== id); this.emit(); }
 
   // ── Shared groups (demo: only you, plus a pretend friend when you "join") ──
   async listGroups() { return JSON.parse(JSON.stringify(this.db.groups || [])); }
@@ -177,6 +205,7 @@ class DemoBackend {
     const s = new Set(ids);
     this.db.apps = this.db.apps.filter(a => !s.has(a.id));
     this.db.jobs = this.db.jobs.filter(j => !s.has(j.app_id));
+    this.db.profiles = (this.db.profiles || []).filter(p => !s.has(p.app_id));
     this.emit();
   }
 
@@ -285,12 +314,20 @@ class SupaBackend {
   }
   async deleteApps(ids) { this.ok(await this.sb.from('apps').delete().in('id', ids)); }
 
-  // Has supabase/schema.sql been re-run for groups + folders (iGo 1.4)?
+  // ── Game accounts saved on an app ──
+  async listProfiles() { return this.ok(await this.sb.from('app_profiles').select('*').order('sort_order', { ascending: true })); }
+  async createProfiles(rows) { return this.ok(await this.sb.from('app_profiles').insert(rows).select()); }
+  async updateProfile(id, patch) { this.ok(await this.sb.from('app_profiles').update({ ...patch, updated_at: nowIso() }).eq('id', id)); }
+  async deleteProfile(id) { this.ok(await this.sb.from('app_profiles').delete().eq('id', id)); }
+
+  // Has the latest supabase/schema.sql been run (groups + folders 1.4, order + accounts 1.5)?
   async schemaReady() {
-    const { error } = await this.sb.from('apps').select('id,folder,group_id').limit(1);
+    const { error } = await this.sb.from('apps').select('id,folder,group_id,sort_order').limit(1);
     if (error) return false;
     const g = await this.sb.from('groups').select('id').limit(1);
-    return !g.error;
+    if (g.error) return false;
+    const p = await this.sb.from('app_profiles').select('id').limit(1);
+    return !p.error;
   }
 
   // ── Shared groups ──
@@ -361,6 +398,7 @@ class SupaBackend {
         .on('postgres_changes', { event: '*', schema: 'public', table: 'builds' }, fire)
         .on('postgres_changes', { event: '*', schema: 'public', table: 'groups' }, fire)
         .on('postgres_changes', { event: '*', schema: 'public', table: 'group_members' }, fire)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'app_profiles' }, fire)
         .subscribe();
       this.poll = setInterval(fire, 20000); // safety net if Realtime is off
     }
