@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="iGo">
+  <meta name="theme-color" content="#000000">
+  <title>iGo</title>
+  <link rel="icon" href="assets/icons/tycoon-cheer.webp">
+  <link rel="apple-touch-icon" href="assets/icons/apple-touch-icon.png">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="stylesheet" href="css/igo.css">
+</head>
+<body>
+  <div class="device">
+    <div class="screen">
+      <div class="wallpaper"><div class="blob"></div></div>
+      <div class="island"><img class="island-gif" src="assets/loading-dice.gif" alt=""><span class="island-pct">0%</span></div>
+      <div class="statusbar">
+        <span id="sb-time">9:41</span>
+        <span class="sb-right"><span class="sb-dot" id="sb-dot" title="Companion"></span><span class="sb-batt"><i></i></span></span>
+      </div>
+      <div id="stage"></div>
+      <div class="sheet-layer"></div>
+      <div class="notif-layer"></div>
+      <div class="splash" id="splash"><img src="assets/loading-dice.gif" alt="Loading"></div>
+    </div>
+  </div>
+  <noscript>iGo needs JavaScript.</noscript>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
