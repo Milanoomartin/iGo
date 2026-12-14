@@ -156,6 +156,53 @@ class DemoBackend {
   }
   async deleteProfile(id) { this.db.profiles = (this.db.profiles || []).filter(p => p.id !== id); this.emit(); }
 
+  // ── Sticker album, trades, rewards (1.7) ──
+  seedPlay() {
+    const ps = this.db.profiles || [];
+    const main = ps.find(p => p.name === 'Main account'), alt = ps.find(p => p.name === 'Alt account');
+    let r = 7;
+    const rnd = () => (r = (r * 16807) % 2147483647) / 2147483647;
+    // Main account = the album from the screenshots (sets 1–9), the rest filled in to make 120 / 198
+    const top = [1,2,6,1,6,8,4,4,4, 2,6,4,2,2,7,4,7,3, 3,4,5,2,3,3,4,3,1, 3,1,2,0,3,1,0,1,1, 0,2,0,0,1,1,1,2,0,
+      2,2,0,1,1,3,3,0,2, 3,1,3,2,4,5,4,1,3, 1,2,1,3,1,1,1,0,1, 4,0,4,0,1,0,3,3,3];
+    const fill = (target, dupe) => { const c = []; for (let i = 81; i < 198; i++) { const want = (198 - i) / 117 * 0.75 + 0.1; c.push(rnd() < want ? 1 + (rnd() < dupe ? Math.floor(rnd() * 3) + 1 : 0) : 0); } let have = c.filter(Boolean).length; for (let k = 0; have > target && k < c.length; k++) if (c[k]) { c[k] = 0; have--; } return c; };
+    const mainCounts = [...top, ...fill(52, 0.25)];
+    const altCounts = Array.from({ length: 198 }, (_, i) => (rnd() < 0.85 - i / 300 ? 1 + (rnd() < 0.4 ? Math.floor(rnd() * 4) : 0) : 0));
+    const at = new Date(Date.now() - 50 * 60e3).toISOString();
+    this.db.albums = [];
+    if (main) { main.player_name = 'Milano'; this.db.albums.push({ profile_id: main.id, album_id: 'PancakesAlbum', counts: mainCounts, player_name: 'Milano', source: 'companion', captured_at: at, updated_at: at }); }
+    if (alt) { alt.player_name = 'Milano Alt'; this.db.albums.push({ profile_id: alt.id, album_id: 'PancakesAlbum', counts: altCounts, player_name: 'Milano Alt', source: 'companion', captured_at: at, updated_at: at }); }
+    this.db.trades = [];
+    const t = Date.now();
+    this.db.rewards = [
+      main && { profile_id: main.id, player_name: 'Milano', loyalty_points: 70, gift_at: new Date(t + 71 * 60e3).toISOString(), wheel_at: null, free_at: new Date(t + 71 * 60e3).toISOString(), auto_collect: true, last_run_at: at, last_result: 'Collected the free gift and 2 free shop items', updated_at: at },
+      alt && { profile_id: alt.id, player_name: 'Milano Alt', loyalty_points: 140, gift_at: new Date(t - 5 * 60e3).toISOString(), wheel_at: new Date(t + 9 * 3600e3).toISOString(), free_at: null, auto_collect: true, last_run_at: null, last_result: null, updated_at: at },
+    ].filter(Boolean);
+  }
+  ensurePlay() { if (!this.db.albums) { this.seedPlay(); this.save(); } }
+  async visibleProfileIds() { return new Set((await this.listProfiles()).map(p => p.id)); }
+  async listAlbums() { this.ensurePlay(); const ids = await this.visibleProfileIds(); return this.db.albums.filter(a => ids.has(a.profile_id)).map(a => ({ ...a, counts: [...a.counts] })); }
+  async saveAlbum(profileId, albumId, counts, extra = {}) {
+    this.ensurePlay();
+    let row = this.db.albums.find(a => a.profile_id === profileId && a.album_id === albumId);
+    if (!row) { row = { profile_id: profileId, album_id: albumId, source: 'manual', captured_at: null }; this.db.albums.push(row); }
+    Object.assign(row, extra, { counts: [...counts], updated_at: nowIso() });
+    this.emit();
+  }
+  async deleteAlbum(profileId, albumId) { this.ensurePlay(); this.db.albums = this.db.albums.filter(a => !(a.profile_id === profileId && a.album_id === albumId)); this.emit(); }
+  async listTrades() { this.ensurePlay(); const ids = await this.visibleProfileIds(); return this.db.trades.filter(t => ids.has(t.from_profile) && ids.has(t.to_profile) && t.status !== 'canceled').map(t => ({ ...t })); }
+  async createTrades(rows) { this.ensurePlay(); const out = rows.map(r => ({ id: uuid(), status: 'planned', note: null, created_at: nowIso(), updated_at: nowIso(), ...r })); this.db.trades.push(...out); this.emit(); return out; }
+  async updateTrade(id, patch) { const t = (this.db.trades || []).find(x => x.id === id); if (t) Object.assign(t, patch, { updated_at: nowIso() }); this.emit(); }
+  async deleteTrades(ids) { this.db.trades = (this.db.trades || []).filter(t => !ids.includes(t.id)); this.emit(); }
+  async listRewards() { this.ensurePlay(); const ids = await this.visibleProfileIds(); return this.db.rewards.filter(r => ids.has(r.profile_id)).map(r => ({ ...r })); }
+  async saveRewards(profileId, patch) {
+    this.ensurePlay();
+    let row = this.db.rewards.find(r => r.profile_id === profileId);
+    if (!row) { row = { profile_id: profileId, auto_collect: true }; this.db.rewards.push(row); }
+    Object.assign(row, patch, { updated_at: nowIso() });
+    this.emit();
+  }
+
   // ── Shared groups (demo: only you, plus a pretend friend when you "join") ──
   async listGroups() { return JSON.parse(JSON.stringify(this.db.groups || [])); }
   inviteCode() { const c = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; let s = ''; for (let i = 0; i < 8; i++) s += c[Math.floor(Math.random() * c.length)]; return s; }
@@ -327,6 +374,21 @@ class SupaBackend {
   async updateProfile(id, patch) { this.ok(await this.sb.from('app_profiles').update({ ...patch, updated_at: nowIso() }).eq('id', id)); }
   async deleteProfile(id) { this.ok(await this.sb.from('app_profiles').delete().eq('id', id)); }
 
+  // ── Sticker album, trades, rewards (1.7) ──
+  async listAlbums() { return this.ok(await this.sb.from('album_counts').select('*')); }
+  async saveAlbum(profileId, albumId, counts, extra = {}) {
+    this.ok(await this.sb.from('album_counts').upsert({ profile_id: profileId, album_id: albumId, counts, ...extra, updated_at: nowIso() }, { onConflict: 'profile_id,album_id' }));
+  }
+  async deleteAlbum(profileId, albumId) { this.ok(await this.sb.from('album_counts').delete().eq('profile_id', profileId).eq('album_id', albumId)); }
+  async listTrades() { return this.ok(await this.sb.from('sticker_trades').select('*').neq('status', 'canceled').order('created_at', { ascending: true })); }
+  async createTrades(rows) { return this.ok(await this.sb.from('sticker_trades').insert(rows).select()); }
+  async updateTrade(id, patch) { this.ok(await this.sb.from('sticker_trades').update({ ...patch, updated_at: nowIso() }).eq('id', id)); }
+  async deleteTrades(ids) { this.ok(await this.sb.from('sticker_trades').delete().in('id', ids)); }
+  async listRewards() { return this.ok(await this.sb.from('profile_rewards').select('*')); }
+  async saveRewards(profileId, patch) {
+    this.ok(await this.sb.from('profile_rewards').upsert({ profile_id: profileId, ...patch, updated_at: nowIso() }, { onConflict: 'profile_id' }));
+  }
+
   // Has the latest supabase/schema.sql been run (groups + folders 1.4, order + accounts 1.5)?
   async schemaReady() {
     const { error } = await this.sb.from('apps').select('id,folder,group_id,sort_order').limit(1);
@@ -407,6 +469,9 @@ class SupaBackend {
         .on('postgres_changes', { event: '*', schema: 'public', table: 'groups' }, fire)
         .on('postgres_changes', { event: '*', schema: 'public', table: 'group_members' }, fire)
         .on('postgres_changes', { event: '*', schema: 'public', table: 'app_profiles' }, fire)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'album_counts' }, fire)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'sticker_trades' }, fire)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'profile_rewards' }, fire)
         .subscribe();
       this.poll = setInterval(fire, 20000); // safety net if Realtime is off
     }

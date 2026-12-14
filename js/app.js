@@ -8,6 +8,9 @@ import {
 
 import { IGO_VERSION as VERSION } from './version.js';
 import { readImportFiles } from './importer.js';
+import { initAlbum, openAlbum, albumWidget, mergePending, acctName } from './album.js';
+import { initRewards, openRewards, rewardsWidget } from './rewards.js';
+import { ALBUM, albumStats, TOTAL } from './album-data.js';
 const GIF = 'assets/loading-dice.gif';
 const PRESETS = [
   { key: 'tycoon-cheer', src: 'assets/icons/tycoon-cheer.webp' },
@@ -32,6 +35,8 @@ const prefs = Object.assign({
   customIcons: [],
   space: 'personal', // which space the home screen shows
   matchBundle: true, // bundle ID follows the app name (MonopolyGo1 → monopolygo1)
+  openTemplate: 'Open {name}', // Open App runs the Shortcut with this name
+  albumTab: 'sets',
 }, (() => { try { return JSON.parse(localStorage.getItem(PREF_KEY)) || {}; } catch { return {}; } })());
 if (prefs.nameBase === 'Tycoon') prefs.nameBase = IGO_CONFIG.nameBase; // old default
 const savePrefs = () => localStorage.setItem(PREF_KEY, JSON.stringify(prefs));
@@ -44,6 +49,7 @@ const S = {
   groups: [], space: prefs.space || 'personal', schemaOk: true,
   profiles: [],    // game accounts saved on apps (all visible apps)
   jobs: [], build: null, builds: [], links: [], jobByApp: new Map(),
+  albums: [], trades: [], rewards: [], playOk: true, // sticker album + free rewards (1.7)
   mode: 'normal', // normal | select | edit
   selected: new Set(), filter: '',
   knownApps: null, knownJobs: new Set(), jobStatus: new Map(),
@@ -92,6 +98,46 @@ function needsSchema() {
   alertBox({ title: 'One more setup step', message: 'Shared groups and folders need the updated database. In Supabase open SQL Editor → New query, paste all of supabase/schema.sql from the new iGo files, press Run, then reload iGo. Your apps are kept.' });
   return true;
 }
+// the sticker album / free rewards need the 1.7 tables
+function playReady() {
+  if (S.playOk) return true;
+  alertBox({ title: 'One more setup step', message: 'The sticker album, trades and free rewards need the updated database. In Supabase open SQL Editor → New query, paste all of supabase/schema.sql from the new iGo files, press Run, then reload iGo. Your apps and accounts are kept.' });
+  return false;
+}
+
+// ── Open App: iPhone can't open an app by bundle ID from a web page, so iGo runs a Shortcut named after the app ──
+const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const shortcutName = a => (prefs.openTemplate || 'Open {name}').replace(/\{name\}/g, a.name);
+const openUrlFor = a => (a.open_url && /^[a-z][a-z0-9+.-]*:/i.test(a.open_url) && !/^(javascript|data|vbscript):/i.test(a.open_url) ? a.open_url
+  : `shortcuts://run-shortcut?name=${encodeURIComponent(shortcutName(a))}&input=text&text=${encodeURIComponent(a.name)}`);
+function openApp(a) {
+  if (!prefs.openSetupSeen && !a.open_url) { openAppGuide(a); return; }
+  if (!isIOS() && !a.open_url) {
+    alertBox({ title: 'Open App works on iPhone', message: `On your iPhone, Open runs the Shortcut “${shortcutName(a)}”, which opens ${a.name}. This browser isn't an iPhone, so there's nothing to open here.` });
+    return;
+  }
+  location.href = openUrlFor(a);
+}
+function openAppGuide(a) {
+  const step = (n, title, sub) => h('div', { class: 'row' }, h('div', { class: 'row-icon', style: 'background:var(--blue)', text: String(n) }),
+    h('div', { class: 'grow' }, h('div', { class: 'title', text: title }), sub && h('div', { class: 'sub', text: sub })));
+  const s = openSheet({
+    title: 'Set up Open App', full: true,
+    right: h('button', { class: 'link-btn', text: 'Close', onclick: () => s.close() }),
+    body: h('div', {},
+      h('div', { class: 'detail-head' }, h('img', { class: 'guide-icon', src: iconSrc(a.icon), alt: '' }), h('h2', { text: `Open ${a.name}` }),
+        h('div', { class: 'sub', style: 'color:var(--label-2);font-size:14px;margin:4px 16px 0', text: 'Your copies share one game, so iOS can only tell them apart by their home-screen name. A tiny Shortcut per app does the opening.' })),
+      h('div', { class: 'group', style: 'margin-top:16px' },
+        step(1, 'Open the Shortcuts app → ＋', 'Or tap the button below'),
+        step(2, 'Add action → “Open App”', `Tap “App” and pick ${a.name} (the copy with that name on your home screen)`),
+        step(3, `Name the shortcut “${shortcutName(a)}”`, 'Exactly like that: iGo calls it by name'),
+        step(4, 'Done. Tap Open App in iGo', 'Shortcuts runs and the right copy opens')),
+      h('div', { class: 'group-foot', text: `Shortcut names follow the pattern in Settings → Open App (now “${prefs.openTemplate || 'Open {name}'}”). Prefer one shortcut for everything? Set the pattern to “iGo Open” and build it with “If Shortcut Input is ${a.name} → Open App ${a.name}” blocks.` }),
+      h('a', { class: 'btn gray', href: 'shortcuts://create-shortcut', text: 'Open Shortcuts' }),
+      h('button', { class: 'btn', style: 'margin-top:10px', text: `I've made it: open ${a.name}`, onclick: () => { prefs.openSetupSeen = true; savePrefs(); s.close(); openApp(a); } })),
+  });
+}
+
 async function promptBox(title, message, { value = '', placeholder = '', ok = 'OK', max = 40 } = {}) {
   const input = h('input', { value, placeholder, maxlength: max, autocomplete: 'off', spellcheck: false });
   setTimeout(() => input.focus(), 60);
@@ -362,6 +408,13 @@ async function refresh() {
       S.schemaOk ? S.be.listGroups().catch(() => S.groups) : Promise.resolve([]),
       S.schemaOk ? S.be.listProfiles().catch(() => S.profiles) : Promise.resolve([])]);
     S.allApps = apps; S.jobs = jobs; S.builds = builds || []; S.build = S.builds[0] || null; S.groups = groups || []; S.profiles = profiles || [];
+    // sticker album, trades, free rewards: tables from schema 1.7 (an older database just has none yet)
+    if (S.schemaOk) {
+      const missing = e => { if (/album_counts|sticker_trades|profile_rewards|does not exist|schema cache/i.test(e.message || '')) S.playOk = false; return null; };
+      const [albums, trades, rewards] = await Promise.all([S.be.listAlbums().catch(missing), S.be.listTrades().catch(missing), S.be.listRewards().catch(missing)]);
+      if (albums && trades && rewards) S.playOk = true;
+      S.albums = mergePending(albums || []); S.trades = trades || []; S.rewards = rewards || [];
+    }
   } catch (e) {
     notify('Sync problem: ' + e.message, { type: 'error' });
     return;
@@ -418,10 +471,11 @@ function buildHome() {
   R.left = h('div');
   R.pill = h('button', { class: 'pill', text: 'Select', onclick: () => setMode(S.mode === 'normal' ? 'select' : 'normal') });
   R.widget = h('div', { class: 'widget', onclick: () => (stats().active ? openQueue() : openUpdates()) });
+  R.minis = h('div', { class: 'mini-row' });
   R.grid = h('div', { class: 'grid' });
   R.empty = h('div', { class: 'empty-home hidden' },
     h('img', { src: GIF, alt: '' }), h('div', { text: 'No apps yet.' }), h('div', { text: 'Tap Create in the dock to make your first one.' }));
-  R.scroll = h('div', { class: 'home-scroll' }, R.widget, R.grid, R.empty);
+  R.scroll = h('div', { class: 'home-scroll' }, R.widget, R.minis, R.grid, R.empty);
 
   R.searchInput = h('input', { placeholder: 'Search', oninput: () => { S.filter = R.searchInput.value.trim().toLowerCase(); renderGrid(); } });
   R.search = h('div', { class: 'search-pill' }, h('span', { text: '🔍' }), R.searchInput);
@@ -467,6 +521,8 @@ function renderHome() {
       h('span', { text: curGroup() ? '👥' : '👤' }), h('b', { text: spaceLabel(S.space) }), h('span', { class: 'caret', text: '▾' })));
   R.left.className = 'home-left';
   renderWidget();
+  // sticker album + free rewards widgets (only once you have game accounts, and the 1.7 tables exist)
+  setKids(R.minis, S.schemaOk && S.playOk && S.profiles.length > 0 && [albumWidget(() => openAlbum()), rewardsWidget(() => openRewards())]);
   renderGrid();
   renderDock();
   renderActionbar();
@@ -898,6 +954,7 @@ function openContextMenu(el, item, ctx) {
     body = [
       h('div', { class: 'ctx-sec' },
         h('div', { class: 'ctx-title' }, h('b', { text: a.name }), h('span', { text: accts.length ? `${accts.length} account${accts.length > 1 ? 's' : ''}` : 'No accounts yet' })),
+        a.last_installed_at && h('button', { class: 'ctx-open', onclick: () => { close(); openApp(a); } }, h('span', { text: '▶' }), ' Open App'),
         accts.slice(0, 4).map(p => h('div', { class: 'ctx-acct', onclick: () => { close(); openAccounts(a.id); } },
           avatarEl(p, 30),
           h('div', { class: 'grow' }, h('div', { class: 'an', text: p.name || 'Unnamed account' }), p.mgo_code && h('div', { class: 'ac mono', text: p.mgo_code })),
@@ -1421,6 +1478,7 @@ function openDetail(id) {
           h('div', {}, h('b', { text: appVersion(a) || '—' }), h('span', { text: 'Version' })),
           h('div', {}, h('b', { text: String(a.installs || 0) }), h('span', { text: 'Installs' })),
           h('div', {}, h('b', { text: status, style: status === 'Needs update' ? 'color:var(--orange)' : status === 'Up to date' ? 'color:var(--green)' : '' }), h('span', { text: 'Status' })))),
+      a.last_installed_at && h('button', { class: 'btn open-app', onclick: () => openApp(a) }, h('span', { class: 'play', text: '▶' }), `Open ${a.name}`),
       action,
       (() => {
         const v = appVersion(a), bAt = appBuildAt(a), out = isOutdated(a);
@@ -1456,6 +1514,17 @@ function openDetail(id) {
           h('div', { class: 'row-icon', style: 'background:var(--blue)', text: '📁' }),
           h('div', { class: 'grow' }, h('div', { class: 'title', text: S.groups.length ? 'Folder & space' : 'Folder' }), orgSub),
           h('span', { class: 'chev', text: '›' })),
+        h('div', { class: 'row tap', onclick: async () => {
+          const a = appById(id);
+          const v = await promptBox('Open App link', `Leave empty to use the Shortcut “${shortcutName(a)}”. Or paste a link that opens this copy (for example a custom URL scheme like mygame2://).`,
+            { value: a.open_url || '', placeholder: 'Shortcut (default)', ok: 'Save', max: 500 });
+          if (v == null) return;
+          if (v && (!/^[a-z][a-z0-9+.-]*:/i.test(v) || /^(javascript|data|vbscript):/i.test(v))) return alertBox({ title: 'Not a link', message: 'Use something like mygame2:// or https://…' });
+          try { await S.be.updateApp(id, { open_url: v || null }); await refresh(); } catch (e) { alertBox({ title: 'Could not save', message: /open_url/.test(e.message) ? 'Run the new supabase/schema.sql first.' : e.message }); }
+        } },
+          h('div', { class: 'row-icon', style: 'background:var(--green)', text: '▶' }),
+          h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Open App' }), h('div', { class: 'sub', text: appById(id)?.open_url ? appById(id).open_url : `Runs the Shortcut “${shortcutName(appById(id))}”` })),
+          h('button', { class: 'mini-btn', text: 'How', onclick: e => { e.stopPropagation(); openAppGuide(appById(id)); } })),
         h('div', { class: 'row tap', onclick: () => openMove([id], { copy: true }) },
           h('div', { class: 'row-icon', style: 'background:var(--purple)', text: '⧉' }),
           h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Copy to…' }), h('div', { class: 'sub', text: 'Same name and bundle ID in another folder or space' })),
@@ -1492,6 +1561,18 @@ function openIconSheet(id) {
 // ════════════════════════════════════════════════════════════════
 //  Accounts saved on an app (name, MGO code, game links, picture, notes)
 // ════════════════════════════════════════════════════════════════
+// album progress + rewards for one account (Profiles page / account cards)
+function playChips(p) {
+  if (!S.playOk) return null;
+  const row = S.albums.find(x => x.profile_id === p.id && x.album_id === ALBUM.id);
+  const st = row ? albumStats(row.counts) : null;
+  return h('div', { class: 'play-chips' },
+    h('button', { type: 'button', class: 'play-chip album', onclick: () => openAlbum({ profileId: p.id }) },
+      h('img', { src: ALBUM.icon, alt: '' }), h('span', { text: st ? `${st.have}/${TOTAL}` : 'Album' })),
+    st && st.dupes > 0 && h('button', { type: 'button', class: 'play-chip', onclick: () => openAlbum({ profileId: p.id, tab: 'trade' }) }, h('span', { text: `🔁 ${st.dupes} extras` })),
+    (p.player_name || S.rewards.some(r => r.profile_id === p.id)) && h('button', { type: 'button', class: 'play-chip gift', onclick: () => openRewards() }, h('span', { text: '🎁 Rewards' })));
+}
+
 function profileCard(p, { app = null } = {}) {
   const links = (p.links || []).filter(Boolean);
   const copyBtn = (text, label) => h('button', { class: 'mini-btn', text: 'Copy', onclick: async e => {
@@ -1513,6 +1594,7 @@ function profileCard(p, { app = null } = {}) {
         copyBtn(u, 'link'));
     })),
     p.notes && h('div', { class: 'acct-notes', text: p.notes }),
+    playChips(p),
     app && h('button', { class: 'prof-app', title: 'Open the app', onclick: () => openDetail(app.id) },
       h('img', { src: iconSrc(app.icon), alt: '' }), h('span', { class: 'pa-name', text: app.name }), h('span', { class: 'mono', text: fullBundle(app) })));
 }
@@ -2258,6 +2340,21 @@ function openSettings() {
       prefField('Name base', 'nameBase', false)),
     h('div', { class: 'group-foot', text: `Numbered apps look like ${prefs.nameBase}5 / ${prefs.bundlePrefix}${prefs.bundleBase}5. Random bundle IDs look like ${prefs.bundleBase}k3x9. Keep the bundle base the lowercase of the name base so they match.` }),
 
+    h('div', { class: 'group-title', text: 'Open App' }),
+    h('div', { class: 'group' }, prefField('Shortcut name', 'openTemplate', false)),
+    h('div', { class: 'group-foot', text: '{name} becomes the app\'s name: “Open {name}” runs the Shortcut “Open MonopolyGo2” for MonopolyGo2. Hold an app → Open App, or tap Open in its page.' }),
+
+    h('div', { class: 'group-title', text: 'Game' }),
+    h('div', { class: 'group' },
+      h('div', { class: 'row tap', onclick: () => openAlbum() },
+        h('div', { class: 'row-icon', style: 'background:#2c8a4b', text: '🃏' }),
+        h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Sticker Album' }), h('div', { class: 'sub', text: `${ALBUM.name}: sets, missing, extras and trades for every account` })),
+        h('span', { class: 'chev', text: '›' })),
+      h('div', { class: 'row tap', onclick: () => openRewards() },
+        h('div', { class: 'row-icon', style: 'background:var(--orange)', text: '🎁' }),
+        h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Free Rewards' }), h('div', { class: 'sub', text: 'Free gift, free shop items and the daily wheel, with alarms' })),
+        h('span', { class: 'chev', text: '›' }))),
+
     h('div', { class: 'group-title', text: 'Your data' }),
     h('div', { class: 'group' },
       h('div', { class: 'row tap', onclick: exportJson },
@@ -2439,4 +2536,7 @@ function tick() {
 }
 
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') scheduleRefresh(); });
+const playCtx = { S, prefs, savePrefs, appById, avatarEl, needsSchema, refresh: () => refresh(), iconSrc, playReady, promptBox };
+initAlbum(playCtx);
+initRewards(playCtx);
 boot();
