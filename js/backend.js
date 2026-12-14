@@ -60,12 +60,15 @@ class DemoBackend {
       icon: 'preset:' + icon, last_installed_at: installedAgo == null ? null : new Date(now - installedAgo).toISOString(),
       installs: installs || 0, created_at: new Date(now - 30 * h).toISOString(),
     });
+    const t2 = mk('Tycoon2', IGO_CONFIG.bundleBase + '2', 'tycoon-cheer', 20 * h, 3);
+    const t3 = mk('Tycoon3', IGO_CONFIG.bundleBase + '3', 'tycoon-scheme', 19 * h, 2);
+    t2.folder = t3.folder = 'Main';
     return {
       user: null,
       simulate: true,
+      groups: [],
       apps: [
-        mk('Tycoon2', IGO_CONFIG.bundleBase + '2', 'tycoon-cheer', 20 * h, 3),
-        mk('Tycoon3', IGO_CONFIG.bundleBase + '3', 'tycoon-scheme', 19 * h, 2),
+        t2, t3,
         mk('WittyOtter', IGO_CONFIG.bundleBase + 'k3x9', 'tycoon-cheer', 1 * h, 1),
         mk('LuckyPanda482', IGO_CONFIG.bundleBase + 'q7ma', 'tycoon-scheme', null, 0),
       ],
@@ -86,16 +89,23 @@ class DemoBackend {
   async google() { this.setAuth({ id: 'demo', email: 'demo.google@igo.local' }); }
   async signOut() { this.setAuth(null); }
 
-  async listApps() { return this.db.apps.slice().sort((a, b) => a.created_at.localeCompare(b.created_at)); }
+  async schemaReady() { return true; }
+  // a bundle ID is unique within a space (personal, or one group)
+  spaceKey(a) { return (a.group_id || 'me') + '|' + (a.bundle_prefix + a.bundle_suffix).toLowerCase(); }
+  async listApps() {
+    this.db.groups = this.db.groups || [];
+    const mine = new Set(this.db.groups.map(g => g.id));
+    return this.db.apps.filter(a => !a.group_id || mine.has(a.group_id)).sort((a, b) => a.created_at.localeCompare(b.created_at));
+  }
   async createApps(rows) {
-    const taken = new Set(this.db.apps.map(a => (a.bundle_prefix + a.bundle_suffix).toLowerCase()));
+    const taken = new Set(this.db.apps.map(a => this.spaceKey(a)));
     const out = [];
     for (const r of rows) {
-      const prefix = r.bundle_prefix || IGO_CONFIG.bundlePrefix;
-      const k = (prefix + r.bundle_suffix).toLowerCase();
-      if (taken.has(k)) throw new Error(`Bundle ID ${prefix}${r.bundle_suffix} already exists`);
+      const row = { id: uuid(), user_id: 'demo', installs: 0, last_installed_at: null, created_at: nowIso(), icon: 'preset:tycoon-cheer',
+        group_id: null, folder: null, ...r, bundle_prefix: r.bundle_prefix || IGO_CONFIG.bundlePrefix };
+      const k = this.spaceKey(row);
+      if (taken.has(k)) throw new Error(`Bundle ID ${row.bundle_prefix}${row.bundle_suffix} already exists`);
       taken.add(k);
-      const row = { id: uuid(), user_id: 'demo', installs: 0, last_installed_at: null, created_at: nowIso(), icon: 'preset:tycoon-cheer', bundle_prefix: prefix, ...r };
       this.db.apps.push(row);
       out.push(row);
     }
@@ -105,12 +115,64 @@ class DemoBackend {
   async updateApp(id, patch) {
     const a = this.db.apps.find(x => x.id === id);
     if (!a) throw new Error('App not found');
-    if (patch.bundle_suffix && this.db.apps.some(x => x.id !== id && (x.bundle_prefix + x.bundle_suffix).toLowerCase() === (a.bundle_prefix + patch.bundle_suffix).toLowerCase())) {
-      throw new Error('That bundle ID is already used by another app');
+    const next = { ...a, ...patch };
+    if (this.db.apps.some(x => x.id !== id && this.spaceKey(x) === this.spaceKey(next))) {
+      throw new Error(`${a.name}: that bundle ID is already used by another app there`);
     }
     Object.assign(a, patch);
     this.emit();
   }
+
+  // ── Shared groups (demo: only you, plus a pretend friend when you "join") ──
+  async listGroups() { return JSON.parse(JSON.stringify(this.db.groups || [])); }
+  inviteCode() { const c = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'; let s = ''; for (let i = 0; i < 8; i++) s += c[Math.floor(Math.random() * c.length)]; return s; }
+  async createGroup(name) {
+    const g = { id: uuid(), name, invite_code: this.inviteCode(), created_by: 'demo', created_at: nowIso(),
+      members: [{ user_id: 'demo', role: 'owner', email: this.db.user?.email, joined_at: nowIso() }] };
+    this.db.groups.push(g);
+    this.emit();
+    return g;
+  }
+  async joinGroup(code) {
+    const c = String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (c.length < 6) throw new Error('That invite code is not valid (it may have been reset)');
+    const own = this.db.groups.find(g => g.invite_code === c);
+    if (own) return own;
+    // pretend someone else's group, with a couple of their apps in it
+    const g = { id: uuid(), name: "Friend's group", invite_code: c, created_by: 'friend', created_at: nowIso(),
+      members: [{ user_id: 'friend', role: 'owner', email: 'friend@igo.local', joined_at: nowIso() },
+        { user_id: 'demo', role: 'member', email: this.db.user?.email, joined_at: nowIso() }] };
+    this.db.groups.push(g);
+    for (const [n, s] of [['SharedOne', 'sharedone'], ['SharedTwo', 'sharedtwo']]) {
+      this.db.apps.push({ id: uuid(), user_id: 'friend', group_id: g.id, folder: null, name: n, bundle_prefix: IGO_CONFIG.bundlePrefix, bundle_suffix: s,
+        icon: 'preset:tycoon-scheme', last_installed_at: null, installs: 0, created_at: nowIso() });
+    }
+    this.emit();
+    return g;
+  }
+  dropGroup(gid) {
+    const personal = new Set(this.db.apps.filter(a => !a.group_id).map(a => this.spaceKey(a)));
+    this.db.apps = this.db.apps.filter(a => {
+      if (a.group_id !== gid) return true;
+      if (a.user_id !== 'demo') return false; // the pretend friend's apps go with them
+      if (personal.has(this.spaceKey({ ...a, group_id: null }))) return false;
+      a.group_id = null;
+      return true;
+    });
+    this.db.groups = this.db.groups.filter(g => g.id !== gid);
+  }
+  async leaveGroup(gid) {
+    const g = this.db.groups.find(x => x.id === gid);
+    if (!g) return;
+    g.members = g.members.filter(m => m.user_id !== 'demo');
+    if (!g.members.length || g.created_by === 'friend') this.dropGroup(gid);
+    else if (!g.members.some(m => m.role === 'owner')) g.members[0].role = 'owner';
+    this.emit();
+  }
+  async deleteGroup(gid) { this.dropGroup(gid); this.emit(); }
+  async renameGroup(gid, name) { const g = this.db.groups.find(x => x.id === gid); if (g) g.name = name; this.emit(); }
+  async resetInvite(gid) { const g = this.db.groups.find(x => x.id === gid); if (g) g.invite_code = this.inviteCode(); this.emit(); return g && g.invite_code; }
+  async removeMember(gid, uid) { const g = this.db.groups.find(x => x.id === gid); if (g) g.members = g.members.filter(m => m.user_id !== uid); this.emit(); }
   async deleteApps(ids) {
     const s = new Set(ids);
     this.db.apps = this.db.apps.filter(a => !s.has(a.id));
@@ -219,9 +281,33 @@ class SupaBackend {
   }
   async updateApp(id, patch) {
     try { this.ok(await this.sb.from('apps').update(patch).eq('id', id)); }
-    catch (e) { if (/duplicate key/i.test(e.message)) throw new Error('That bundle ID is already used by another app'); throw e; }
+    catch (e) { if (/duplicate key/i.test(e.message)) throw new Error('That bundle ID is already used by another app there'); throw e; }
   }
   async deleteApps(ids) { this.ok(await this.sb.from('apps').delete().in('id', ids)); }
+
+  // Has supabase/schema.sql been re-run for groups + folders (iGo 1.4)?
+  async schemaReady() {
+    const { error } = await this.sb.from('apps').select('id,folder,group_id').limit(1);
+    if (error) return false;
+    const g = await this.sb.from('groups').select('id').limit(1);
+    return !g.error;
+  }
+
+  // ── Shared groups ──
+  async listGroups() {
+    const rows = this.ok(await this.sb.from('groups')
+      .select('id,name,invite_code,created_by,created_at,group_members(user_id,role,email,joined_at)')
+      .order('created_at', { ascending: true }));
+    return rows.map(g => ({ ...g, members: (g.group_members || []).sort((a, b) => a.joined_at.localeCompare(b.joined_at)) }));
+  }
+  async rpc(fn, args) { return this.ok(await this.sb.rpc(fn, args)); }
+  createGroup(name) { return this.rpc('igo_create_group', { group_name: name }); }
+  joinGroup(code) { return this.rpc('igo_join_group', { code }); }
+  leaveGroup(gid) { return this.rpc('igo_leave_group', { gid }); }
+  deleteGroup(gid) { return this.rpc('igo_delete_group', { gid }); }
+  renameGroup(gid, name) { return this.rpc('igo_rename_group', { gid, new_name: name }); }
+  resetInvite(gid) { return this.rpc('igo_reset_invite', { gid }); }
+  removeMember(gid, uid) { return this.rpc('igo_remove_member', { gid, member: uid }); }
 
   async listJobs() { return this.ok(await this.sb.from('install_jobs').select('*').neq('status', 'canceled').order('queued_at', { ascending: true })); }
   async enqueue(appIds) {
@@ -273,6 +359,8 @@ class SupaBackend {
         .on('postgres_changes', { event: '*', schema: 'public', table: 'apps' }, fire)
         .on('postgres_changes', { event: '*', schema: 'public', table: 'install_jobs' }, fire)
         .on('postgres_changes', { event: '*', schema: 'public', table: 'builds' }, fire)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'groups' }, fire)
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'group_members' }, fire)
         .subscribe();
       this.poll = setInterval(fire, 20000); // safety net if Realtime is off
     }

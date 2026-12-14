@@ -53,6 +53,38 @@ export function maxNumber(base, values) {
   return max;
 }
 
+/**
+ * Numbered runs among saved apps, to "continue a series":
+ * bundles milanoab1…9 named MilanoB1…9 → { nameBase: 'MilanoB', bundleBase: 'milanoab', next: 10 }.
+ * nameBase is null when the names don't follow the numbers (e.g. monopolygo10…14 with mixed names).
+ * Newest series first.
+ */
+export function findSeries(apps) {
+  const map = new Map();
+  for (const a of apps) {
+    const m = /^(.*?[A-Za-z-])(\d+)$/.exec(a.bundle_suffix || '');
+    if (!m) continue;
+    const key = (a.bundle_prefix + m[1]).toLowerCase();
+    let s = map.get(key);
+    if (!s) map.set(key, s = { bundlePrefix: a.bundle_prefix, bundleBase: m[1], count: 0, max: 0, names: new Map(), last: '' });
+    const n = parseInt(m[2], 10);
+    s.count++;
+    s.max = Math.max(s.max, n);
+    if ((a.created_at || '') > s.last) s.last = a.created_at || '';
+    const nm = /^(.*?)(\d+)$/.exec(a.name || '');
+    if (nm && nm[1] && parseInt(nm[2], 10) === n) s.names.set(nm[1], (s.names.get(nm[1]) || 0) + 1);
+  }
+  const out = [];
+  for (const s of map.values()) {
+    let best = null, bestN = 0;
+    for (const [k, v] of s.names) if (v > bestN) { best = k; bestN = v; }
+    const nameBase = best && bestN * 2 >= s.count ? best : null;
+    if (s.count < 2 && !nameBase) continue; // a lone "…k3x9" random bundle isn't a series
+    out.push({ nameBase, bundleBase: s.bundleBase, bundlePrefix: s.bundlePrefix, count: s.count, max: s.max, next: s.max + 1, last: s.last });
+  }
+  return out.sort((a, b) => b.last.localeCompare(a.last));
+}
+
 // The bundle ID that "matches" a name: MonopolyGo1 → monopolygo1 (lowercase, letters/digits/hyphens only)
 export function bundleFromName(name) {
   return (name || '').toLowerCase().replace(/[^a-z0-9-]/g, '').replace(/^-+/, '').slice(0, 64);

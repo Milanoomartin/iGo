@@ -7,12 +7,19 @@ import {
 } from './ui.js';
 
 import { IGO_VERSION as VERSION } from './version.js';
+import { readImportFiles } from './importer.js';
 const GIF = 'assets/loading-dice.gif';
 const PRESETS = [
   { key: 'tycoon-cheer', src: 'assets/icons/tycoon-cheer.webp' },
   { key: 'tycoon-scheme', src: 'assets/icons/tycoon-scheme.webp' },
 ];
 const DEFAULT_AVG = 75; // seconds per app until real timings exist
+// Short account ID shown in Settings and in iGo Companion, so you can see both use the same account
+const accountCode = id => String(id || '').replace(/-/g, '').slice(0, 6).toUpperCase();
+const signInMethod = u => {
+  const p = (u && u.app_metadata && u.app_metadata.providers) || [];
+  return p.length ? p.map(x => x === 'google' ? 'Google' : x === 'email' ? 'Email' : x).join(' + ') : 'Email';
+};
 const ACTIVE = ['queued', 'signing'];
 
 // ── Preferences (this device) ───────────────────────────────────
@@ -23,6 +30,7 @@ const prefs = Object.assign({
   bundleBase: IGO_CONFIG.bundleBase,
   nameBase: IGO_CONFIG.nameBase,
   customIcons: [],
+  space: 'personal', // which space the home screen shows
   matchBundle: true, // bundle ID follows the app name (MonopolyGo1 → monopolygo1)
 }, (() => { try { return JSON.parse(localStorage.getItem(PREF_KEY)) || {}; } catch { return {}; } })());
 if (prefs.nameBase === 'Tycoon') prefs.nameBase = IGO_CONFIG.nameBase; // old default
@@ -31,7 +39,10 @@ const savePrefs = () => localStorage.setItem(PREF_KEY, JSON.stringify(prefs));
 // ── State ───────────────────────────────────────────────────────
 const S = {
   be: null, user: null,
-  apps: [], jobs: [], build: null, links: [], jobByApp: new Map(),
+  apps: [],        // apps in the space you're looking at (Personal or one shared group)
+  allApps: [],     // every app you can see
+  groups: [], space: prefs.space || 'personal', schemaOk: true,
+  jobs: [], build: null, links: [], jobByApp: new Map(),
   mode: 'normal', // normal | select | edit
   selected: new Set(), filter: '',
   knownApps: null, knownJobs: new Set(), jobStatus: new Map(),
@@ -45,7 +56,38 @@ export const iconSrc = icon => {
   if (icon.startsWith('preset:')) return (PRESETS.find(p => 'preset:' + p.key === icon) || PRESETS[0]).src;
   return icon;
 };
-const appById = id => S.apps.find(a => a.id === id);
+const appById = id => S.allApps.find(a => a.id === id);
+// ── Spaces (Personal / shared groups) and folders ──
+const curGroup = () => (S.space && S.space !== 'personal' ? S.space : null);
+const inSpace = (a, space = S.space) => (space === 'personal' || !space ? !a.group_id : a.group_id === space);
+const spaceLabel = sp => (!sp || sp === 'personal' ? 'Personal' : (S.groups.find(g => g.id === sp)?.name || 'Group'));
+const foldersOf = apps => [...new Set(apps.map(a => a.folder).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+const validFolder = v => !!v && v.length <= 30 && !/[<>&"'\r\n\t]/.test(v);
+function needsSchema() {
+  if (S.schemaOk) return false;
+  alertBox({ title: 'One more setup step', message: 'Shared groups and folders need the updated database. In Supabase open SQL Editor → New query, paste all of supabase/schema.sql from the new iGo files, press Run, then reload iGo. Your apps are kept.' });
+  return true;
+}
+async function promptBox(title, message, { value = '', placeholder = '', ok = 'OK', max = 40 } = {}) {
+  const input = h('input', { value, placeholder, maxlength: max, autocomplete: 'off', spellcheck: false });
+  setTimeout(() => input.focus(), 60);
+  // Enter = OK (the OK button is the last one in the box)
+  input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); input.closest('.alert')?.querySelector('.a-btns button:last-child')?.click(); } });
+  const v = await alertBox({ title, message, content: h('div', { class: 'field', style: 'margin-top:12px' }, input),
+    buttons: [{ text: 'Cancel', value: false }, { text: ok, value: true, bold: true }] });
+  return v ? input.value.trim() : null;
+}
+// apply the same change to several apps one by one (so one duplicate doesn't block the rest)
+async function updateMany(ids, patchFor) {
+  let ok = 0; const fails = [];
+  for (const id of ids) {
+    try { await S.be.updateApp(id, typeof patchFor === 'function' ? patchFor(appById(id)) : patchFor); ok++; }
+    catch (e) { const n = appById(id)?.name || 'App'; fails.push(e.message.startsWith(n + ':') ? e.message : `${n}: ${e.message}`); }
+  }
+  await refresh();
+  if (fails.length) alertBox({ title: `${fails.length} app${fails.length > 1 ? 's' : ''} not changed`, message: fails.slice(0, 4).join('\n') + (fails.length > 4 ? '\n…' : '') });
+  return ok;
+}
 const fullBundle = a => a.bundle_prefix + a.bundle_suffix;
 const isOutdated = a => !!(S.build && a.last_installed_at && new Date(a.last_installed_at) < new Date(S.build.uploaded_at));
 const neverInstalled = a => !a.last_installed_at;
@@ -95,6 +137,35 @@ async function boot() {
   if (user) enterHome(user); else showLock();
   setInterval(tick, 1000);
   tick();
+  // Browsers (especially on iPhone) can keep running an old cached copy after new files are uploaded:
+  // look for a newer version now, every 10 minutes and whenever iGo comes back to the foreground.
+  setTimeout(checkForUpdate, 3000);
+  setInterval(checkForUpdate, 10 * 60e3);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) checkForUpdate(); });
+}
+
+// ── Updates ─────────────────────────────────────────────────────
+const APP_FILES = ['./', 'index.html', 'manifest.webmanifest', 'css/igo.css',
+  'js/app.js', 'js/backend.js', 'js/gen.js', 'js/ui.js', 'js/config.js', 'js/version.js', 'js/importer.js'];
+let updateOffered = '';
+async function checkForUpdate() {
+  try {
+    const r = await fetch('js/version.js?t=' + Date.now(), { cache: 'no-store' });
+    const m = r.ok && /IGO_VERSION\s*=\s*['"]([^'"]+)['"]/.exec(await r.text());
+    if (!m || m[1] === VERSION || m[1] === updateOffered) return;
+    updateOffered = m[1];
+    const go = await alertBox({
+      title: 'Update available',
+      message: `iGo ${m[1]} is ready (you're on ${VERSION}). Update now? Your apps are saved, nothing is lost.`,
+      buttons: [{ text: 'Later', value: false }, { text: 'Update', value: true, bold: true }],
+    });
+    if (go) await applyUpdate();
+  } catch { /* offline: try again later */ }
+}
+async function applyUpdate() {
+  // re-download every file into the browser cache, then restart on the new copy
+  await Promise.all(APP_FILES.map(f => fetch(f, { cache: 'reload' }).catch(() => {})));
+  location.reload();
 }
 
 function showLock() {
@@ -204,6 +275,7 @@ async function enterHome(user) {
   }
   buildHome();
   S.unsub = S.be.subscribe(scheduleRefresh);
+  try { S.schemaOk = await S.be.schemaReady(); } catch { S.schemaOk = false; }
   await refresh();
   loadLinks();
   S.linkTimer = setInterval(loadLinks, 60e3);
@@ -213,7 +285,7 @@ function leaveHome() {
   S.user = null;
   S.unsub && S.unsub();
   clearInterval(S.linkTimer);
-  S.apps = []; S.jobs = []; S.knownApps = null; S.firstLoad = true; S.jobStatus.clear(); S.mode = 'normal'; S.selected.clear();
+  S.apps = []; S.allApps = []; S.groups = []; S.jobs = []; S.knownApps = null; S.firstLoad = true; S.jobStatus.clear(); S.mode = 'normal'; S.selected.clear();
   document.querySelectorAll('.sheet-layer > *').forEach(n => n.remove());
   showLock();
 }
@@ -231,12 +303,15 @@ function scheduleRefresh() { clearTimeout(refreshT); refreshT = setTimeout(refre
 async function refresh() {
   if (!S.user) return;
   try {
-    const [apps, jobs, build] = await Promise.all([S.be.listApps(), S.be.listJobs(), S.be.latestBuild()]);
-    S.apps = apps; S.jobs = jobs; S.build = build;
+    const [apps, jobs, build, groups] = await Promise.all([S.be.listApps(), S.be.listJobs(), S.be.latestBuild(),
+      S.schemaOk ? S.be.listGroups().catch(() => S.groups) : Promise.resolve([])]);
+    S.allApps = apps; S.jobs = jobs; S.build = build; S.groups = groups || [];
   } catch (e) {
     notify('Sync problem: ' + e.message, { type: 'error' });
     return;
   }
+  if (S.space !== 'personal' && !S.groups.some(g => g.id === S.space)) { S.space = prefs.space = 'personal'; savePrefs(); }
+  S.apps = S.allApps.filter(a => inSpace(a));
   const m = new Map();
   for (const j of S.jobs) {
     const cur = m.get(j.app_id);
@@ -329,7 +404,11 @@ function renderHome() {
   R.home.classList.toggle('editing', S.mode === 'edit');
   R.pill.textContent = S.mode === 'normal' ? 'Select' : 'Done';
   R.pill.classList.toggle('on', S.mode !== 'normal');
-  R.left.replaceChildren(S.be.demo ? h('span', { class: 'demo-chip', text: 'DEMO' }) : h('span'));
+  setKids(R.left,
+    S.be.demo && h('span', { class: 'demo-chip', title: 'Demo mode: apps are only saved in this browser', text: 'DEMO · not synced' }),
+    S.groups.length > 0 && h('button', { class: 'space-pill', onclick: openSpaces, title: 'Switch between your apps and shared groups' },
+      h('span', { text: curGroup() ? '👥' : '👤' }), h('b', { text: spaceLabel(S.space) }), h('span', { class: 'caret', text: '▾' })));
+  R.left.className = 'home-left';
   renderWidget();
   renderGrid();
   renderDock();
@@ -374,47 +453,152 @@ function ringSvg(frac) {
   return wrap;
 }
 
+// One app icon. inFolder: shown inside an open folder (always opens the app; no select/edit marks)
+function appTile(a, { st = stats(), isNew = false, delay = null, inFolder = false } = {}) {
+  const mode = inFolder ? 'normal' : S.mode;
+  const j = S.jobByApp.get(a.id);
+  const wrap = h('div', { class: 'icon-wrap' }, h('img', { class: 'icon', src: iconSrc(a.icon), alt: '', loading: 'lazy' }));
+  if (j && j.status === 'queued') wrap.append(h('div', { class: 'ring queued' }));
+  if (j && j.status === 'signing') wrap.append(ringSvg(st.cur && st.cur.id === j.id ? st.curFrac : 0.1));
+  if (mode === 'normal') {
+    if (j && j.status === 'failed') wrap.append(h('div', { class: 'badge', text: '!' }));
+    else if (isOutdated(a) && !(j && ACTIVE.includes(j.status))) wrap.append(h('div', { class: 'badge upd', text: '↑' }));
+    else if (j && j.status === 'signed' && j.finished_at && Date.now() - new Date(j.finished_at) < 30 * 60e3) wrap.append(h('div', { class: 'badge ok', text: '✓' }));
+  }
+  if (mode === 'edit') wrap.append(h('button', { class: 'minus', text: '−', onclick: e => { e.stopPropagation(); deleteApps([a.id]); } }));
+  if (mode === 'select') wrap.append(h('div', { class: 'check' }));
+  const el = h('div', {
+    class: 'app' + (isNew ? ' pop' : '') + (mode === 'select' && S.selected.has(a.id) ? ' sel' : ''),
+    'data-id': a.id,
+    style: delay != null ? `animation-delay:${delay}ms` : null,
+    onclick: () => {
+      if (mode === 'edit') return;
+      if (mode === 'select') {
+        if (S.selected.has(a.id)) S.selected.delete(a.id); else S.selected.add(a.id);
+        el.classList.toggle('sel', S.selected.has(a.id));
+        renderActionbar();
+        return;
+      }
+      openDetail(a.id);
+    },
+  }, wrap, h('div', { class: 'label', text: a.name }));
+  if (!inFolder) onLongPress(el, () => { if (S.mode === 'normal') setMode('edit'); });
+  return el;
+}
+
+// A folder on the home screen: mini icons, a badge for apps needing an update
+function folderTile(name, { isNew = false, delay = null } = {}) {
+  const apps = S.apps.filter(a => a.folder === name);
+  const wrap = h('div', { class: 'icon-wrap' }, h('div', { class: 'folder-icon' }, apps.slice(0, 9).map(a => h('img', { src: iconSrc(a.icon), alt: '' }))));
+  const busy = apps.some(a => ACTIVE.includes(S.jobByApp.get(a.id)?.status));
+  const outd = apps.filter(a => isOutdated(a) && !ACTIVE.includes(S.jobByApp.get(a.id)?.status)).length;
+  if (S.mode === 'normal') {
+    if (busy) wrap.append(h('div', { class: 'badge ok', text: '⏳' }));
+    else if (outd) wrap.append(h('div', { class: 'badge upd', text: String(outd) }));
+  }
+  if (S.mode === 'select') wrap.append(h('div', { class: 'check' }));
+  const all = apps.length > 0 && apps.every(a => S.selected.has(a.id));
+  const some = apps.some(a => S.selected.has(a.id));
+  const el = h('div', {
+    class: 'app folder' + (isNew ? ' pop' : '') + (S.mode === 'select' ? (all ? ' sel' : some ? ' part' : '') : ''),
+    style: delay != null ? `animation-delay:${delay}ms` : null,
+    onclick: () => {
+      if (S.mode === 'edit') return;
+      if (S.mode === 'select') { apps.forEach(a => (all ? S.selected.delete(a.id) : S.selected.add(a.id))); renderGrid(); renderActionbar(); return; }
+      openFolder(name);
+    },
+  }, wrap, h('div', { class: 'label', text: name }));
+  onLongPress(el, () => { if (S.mode === 'normal') setMode('edit'); });
+  return el;
+}
+
 function renderGrid() {
   const st = stats();
   const f = S.filter;
-  const list = S.apps.filter(a => !f || a.name.toLowerCase().includes(f) || fullBundle(a).toLowerCase().includes(f));
   const first = S.knownApps == null;
   if (first) S.knownApps = new Set();
   let i = 0;
-  const tiles = list.map(a => {
-    const isNew = !S.knownApps.has(a.id);
-    S.knownApps.add(a.id);
-    const j = S.jobByApp.get(a.id);
-    const wrap = h('div', { class: 'icon-wrap' }, h('img', { class: 'icon', src: iconSrc(a.icon), alt: '', loading: 'lazy' }));
-    if (j && j.status === 'queued') wrap.append(h('div', { class: 'ring queued' }));
-    if (j && j.status === 'signing') wrap.append(ringSvg(st.cur && st.cur.id === j.id ? st.curFrac : 0.1));
-    if (S.mode === 'normal') {
-      if (j && j.status === 'failed') wrap.append(h('div', { class: 'badge', text: '!' }));
-      else if (isOutdated(a) && !(j && ACTIVE.includes(j.status))) wrap.append(h('div', { class: 'badge upd', text: '↑' }));
-      else if (j && j.status === 'signed' && j.finished_at && Date.now() - new Date(j.finished_at) < 30 * 60e3) wrap.append(h('div', { class: 'badge ok', text: '✓' }));
-    }
-    if (S.mode === 'edit') wrap.append(h('button', { class: 'minus', text: '−', onclick: e => { e.stopPropagation(); deleteApps([a.id]); } }));
-    if (S.mode === 'select') wrap.append(h('div', { class: 'check' }));
-    const el = h('div', {
-      class: 'app' + (isNew ? ' pop' : '') + (S.selected.has(a.id) ? ' sel' : ''),
-      'data-id': a.id,
-      style: isNew && first ? `animation-delay:${Math.min(i++ * 30, 600)}ms` : null,
-      onclick: () => {
-        if (S.mode === 'edit') return;
-        if (S.mode === 'select') {
-          if (S.selected.has(a.id)) S.selected.delete(a.id); else S.selected.add(a.id);
-          el.classList.toggle('sel', S.selected.has(a.id));
-          renderActionbar();
-          return;
-        }
-        openDetail(a.id);
-      },
-    }, wrap, h('div', { class: 'label', text: a.name }));
-    onLongPress(el, () => { if (S.mode === 'normal') setMode('edit'); });
-    return el;
-  });
+  const seen = key => { const n = !S.knownApps.has(key); S.knownApps.add(key); return n; };
+  const delay = isNew => (isNew && first ? Math.min(i++ * 30, 600) : null);
+  let tiles;
+  if (f) { // searching: every match, folders opened up
+    tiles = S.apps.filter(a => a.name.toLowerCase().includes(f) || fullBundle(a).toLowerCase().includes(f) || (a.folder || '').toLowerCase().includes(f))
+      .map(a => { const n = seen(a.id); return appTile(a, { st, isNew: n, delay: delay(n) }); });
+  } else {
+    tiles = [
+      ...foldersOf(S.apps).map(name => { const n = seen('folder:' + name); return folderTile(name, { isNew: n, delay: delay(n) }); }),
+      ...S.apps.filter(a => !a.folder).map(a => { const n = seen(a.id); return appTile(a, { st, isNew: n, delay: delay(n) }); }),
+    ];
+  }
   R.grid.replaceChildren(...tiles);
   R.empty.classList.toggle('hidden', S.apps.length > 0);
+}
+
+// iOS-style open folder: big title (tap to rename), its apps, and one-tap install buttons
+function openFolder(name) {
+  let cur = name;
+  const layer = h('div', { class: 'folder-layer' });
+  const title = h('input', { class: 'folder-title', value: name, maxlength: 30, spellcheck: false, title: 'Tap to rename' });
+  const grid = h('div', { class: 'grid folder-grid' });
+  const actions = h('div', { class: 'folder-actions' });
+  const close = () => { S.live.delete(render); layer.classList.add('out'); setTimeout(() => layer.remove(), 260); };
+  layer.addEventListener('click', e => { if (e.target === layer) close(); });
+  title.addEventListener('keydown', e => { if (e.key === 'Enter') title.blur(); });
+  title.addEventListener('change', async () => {
+    const v = title.value.trim();
+    if (!validFolder(v) || v === cur) { title.value = cur; return; }
+    const ids = S.apps.filter(a => a.folder === cur).map(a => a.id);
+    cur = v;
+    await updateMany(ids, { folder: v });
+  });
+  const go = async list => { close(); await enqueue(list.map(a => a.id)); openQueue(); };
+  function render() {
+    const apps = S.apps.filter(a => a.folder === cur);
+    if (!apps.length) { close(); return; }
+    const st = stats();
+    grid.replaceChildren(...apps.map(a => appTile(a, { st, inFolder: true })));
+    const outd = apps.filter(a => isOutdated(a) && !ACTIVE.includes(S.jobByApp.get(a.id)?.status));
+    setKids(actions,
+      h('div', { class: 'btn-row' },
+        outd.length > 0 && h('button', { class: 'btn small', style: 'background:var(--orange);color:#241400', text: `Update ${outd.length}`, onclick: () => go(outd) }),
+        h('button', { class: 'btn small', text: `Install all ${apps.length}`, onclick: () => go(apps) })),
+      h('div', { class: 'btn-row' },
+        h('button', { class: 'btn small gray', text: 'Select…', onclick: () => { close(); setMode('select'); S.selected = new Set(apps.map(a => a.id)); renderHome(); } }),
+        h('button', { class: 'btn small gray', text: 'Copy to…', onclick: () => openMove(apps.map(a => a.id), { copy: true }) }),
+        h('button', { class: 'btn small gray', text: '＋ New', onclick: () => { close(); openCreate({ folder: cur }); } })),
+      h('button', { class: 'link-btn', style: 'display:block;margin:12px auto 0;font-size:13px', text: 'Remove folder (keeps the apps)', onclick: async () => {
+        if (!await confirmBox(`Remove "${cur}"?`, 'The apps move back onto the home screen. Nothing is deleted.', 'Remove')) return;
+        await updateMany(apps.map(a => a.id), { folder: null });
+      } }));
+  }
+  layer.append(h('div', { class: 'folder-panel' }, title, grid, actions));
+  $('.screen').append(layer);
+  S.live.add(render);
+  render();
+}
+
+// Pick which space the home screen shows
+function openSpaces() {
+  const row = (id, icon, label, sub) => h('div', { class: 'row tap', onclick: () => { s.close(); switchSpace(id); } },
+    h('div', { class: 'row-icon', style: `background:${id === 'personal' ? 'var(--blue)' : 'var(--purple)'}`, text: icon }),
+    h('div', { class: 'grow' }, h('div', { class: 'title', text: label }), h('div', { class: 'sub', text: sub })),
+    S.space === id ? h('span', { style: 'color:var(--blue);font-weight:700', text: '✓' }) : null);
+  const count = sp => S.allApps.filter(a => inSpace(a, sp)).length;
+  const s = openSheet({
+    title: 'Spaces', right: h('button', { class: 'link-btn', text: 'Done', onclick: () => s.close() }),
+    body: h('div', {},
+      h('div', { class: 'group' },
+        row('personal', '👤', 'Personal', `${count('personal')} apps · only you`),
+        ...S.groups.map(g => row(g.id, '👥', g.name, `${count(g.id)} apps · ${g.members.length} ${g.members.length === 1 ? 'person' : 'people'}`))),
+      h('button', { class: 'btn gray', text: 'Manage shared groups', onclick: () => { s.close(); openGroups(); } })),
+  });
+}
+function switchSpace(id) {
+  S.space = prefs.space = id; savePrefs();
+  S.apps = S.allApps.filter(a => inSpace(a));
+  S.knownApps = null; S.selected.clear(); S.mode = 'normal';
+  renderHome();
+  notify(`Showing ${spaceLabel(id)}`, { app: 'Spaces' });
 }
 
 function renderDock() {
@@ -448,9 +632,11 @@ function renderActionbar() {
       h('button', { text: 'None', onclick: () => pickSet([]) }),
       outdated.length > 0 && h('button', { text: `Needs update (${outdated.length})`, onclick: () => pickSet(outdated.map(a => a.id)) }),
       never.length > 0 && h('button', { text: `Never installed (${never.length})`, onclick: () => pickSet(never.map(a => a.id)) }),
-      failedIds.length > 0 && h('button', { text: `Failed (${failedIds.length})`, onclick: () => pickSet(failedIds.map(a => a.id)) })),
+      failedIds.length > 0 && h('button', { text: `Failed (${failedIds.length})`, onclick: () => pickSet(failedIds.map(a => a.id)) }),
+      ...foldersOf(S.apps).map(f => { const ids = S.apps.filter(a => a.folder === f).map(a => a.id); return h('button', { text: `📁 ${f} (${ids.length})`, onclick: () => pickSet(ids) }); })),
     h('div', { class: 'btn-row' },
-      h('button', { class: 'btn red', style: 'flex:0 0 96px', disabled: !n, text: 'Delete', onclick: () => deleteApps([...S.selected]) }),
+      h('button', { class: 'btn red', style: 'flex:0 0 76px', disabled: !n, text: 'Delete', onclick: () => deleteApps([...S.selected]) }),
+      h('button', { class: 'btn gray', style: 'flex:0 0 84px', disabled: !n, text: 'Move…', title: 'Put in a folder, or move / copy to another space', onclick: () => openMove([...S.selected]) }),
       h('button', { class: 'btn', disabled: !n, text: n ? `Install ${n} app${n > 1 ? 's' : ''}` : 'Tap apps to select', onclick: async () => {
         const ids = [...S.selected];
         await enqueue(ids);
@@ -496,8 +682,133 @@ async function deleteApps(ids) {
 }
 
 // ════════════════════════════════════════════════════════════════
+//  Move / copy apps: folders and spaces
+// ════════════════════════════════════════════════════════════════
+// copy: make copies (same name + bundle ID) instead of moving. target: preselected space id.
+function openMove(ids, { copy = false, target = null } = {}) {
+  if (needsSchema()) return;
+  const apps = ids.map(appById).filter(Boolean);
+  if (!apps.length) return;
+  const spaceOf = a => a.group_id || 'personal';
+  const from = apps.every(a => spaceOf(a) === spaceOf(apps[0])) ? spaceOf(apps[0]) : S.space;
+  const same = apps.every(a => (a.folder || null) === (apps[0].folder || null));
+  const M = { copy, space: target || from, folder: undefined }; // folder: undefined = keep each app's folder, null = none, 'X' = folder X
+  const body = h('div');
+  const go = h('button', { class: 'btn' });
+  const count = sp => S.allApps.filter(a => inSpace(a, sp)).length;
+  const opt = (on, label, sub, onclick, icon, color) => h('div', { class: 'row tap', onclick },
+    icon && h('div', { class: 'row-icon', style: `background:${color || 'var(--blue)'}`, text: icon }),
+    h('div', { class: 'grow' }, h('div', { class: 'title', text: label }), sub && h('div', { class: 'sub', text: sub })),
+    h('div', { class: 'check-circle' + (on ? ' on' : '') }));
+  const modeSeg = seg([{ label: 'Move', value: false }, { label: 'Copy', value: true }], M.copy, v => { M.copy = v; render(); });
+
+  function render() {
+    const spaces = [{ id: 'personal', label: 'Personal', icon: '👤' }, ...S.groups.map(g => ({ id: g.id, label: g.name, icon: '👥' }))];
+    const there = S.allApps.filter(a => inSpace(a, M.space));
+    const folders = foldersOf(there);
+    const shown = [...new Set([...folders, ...(typeof M.folder === 'string' ? [M.folder] : [])])].sort((a, b) => a.localeCompare(b));
+    const keepLabel = M.copy ? 'Same folder as now' : 'Keep current folder';
+    const keepSub = same ? (apps[0].folder ? '📁 ' + apps[0].folder : 'No folder') : 'Each app keeps its own';
+    setKids(body,
+      modeSeg,
+      h('div', { class: 'group-foot', style: 'margin:8px 14px 16px', text: M.copy
+        ? 'Copies get the same names and bundle IDs. Any already saved in that space are skipped. The originals stay where they are.'
+        : 'Moving keeps each app\'s install history.' }),
+      (spaces.length > 1 || M.copy) && h('div', { class: 'group-title', text: M.copy ? 'Copy into' : 'Space' }),
+      (spaces.length > 1 || M.copy) && h('div', { class: 'group' }, spaces.map(sp => opt(M.space === sp.id, sp.label + (sp.id === from ? ' (where they are now)' : ''),
+        `${count(sp.id)} apps`, () => { M.space = sp.id; render(); }, sp.icon, sp.id === 'personal' ? 'var(--blue)' : 'var(--purple)'))),
+      h('div', { class: 'group-title', text: 'Folder' }),
+      h('div', { class: 'group' },
+        opt(M.folder === undefined, keepLabel, keepSub, () => { M.folder = undefined; render(); }),
+        opt(M.folder === null, 'No folder', 'Loose on the home screen', () => { M.folder = null; render(); }),
+        ...shown.map(f => opt(M.folder === f, '📁 ' + f, folders.includes(f) ? `${there.filter(a => a.folder === f).length} apps` : 'New folder', () => { M.folder = f; render(); })),
+        h('div', { class: 'row tap', onclick: async () => {
+          const v = await promptBox('New folder', 'Name the folder.', { placeholder: 'e.g. Main accounts', ok: 'Create', max: 30 });
+          if (v == null) return;
+          if (!validFolder(v)) { alertBox({ title: 'Folder name', message: '1–30 characters, without < > & " \'' }); return; }
+          M.folder = v; render();
+        } }, h('div', { class: 'row-icon', style: 'background:var(--green)', text: '＋' }), h('div', { class: 'grow title', text: 'New folder…' }))));
+    const noop = !M.copy && M.space === from && (M.folder === undefined || (same && (apps[0].folder || null) === M.folder));
+    go.disabled = noop;
+    go.textContent = noop ? 'Choose a folder or space' : `${M.copy ? 'Copy' : 'Move'} ${apps.length} app${apps.length > 1 ? 's' : ''}`;
+  }
+
+  go.addEventListener('click', async () => {
+    const gid = M.space === 'personal' ? null : M.space;
+    const folderFor = a => (M.folder === undefined ? (a.folder || null) : M.folder);
+    go.disabled = true;
+    if (M.copy) {
+      const taken = new Set(S.allApps.filter(a => inSpace(a, M.space)).map(a => fullBundle(a).toLowerCase()));
+      const rows = []; let skipped = 0;
+      for (const a of apps) {
+        const k = fullBundle(a).toLowerCase();
+        if (taken.has(k)) { skipped++; continue; }
+        taken.add(k);
+        rows.push({ name: a.name, bundle_prefix: a.bundle_prefix, bundle_suffix: a.bundle_suffix, icon: a.icon, group_id: gid, folder: folderFor(a) });
+      }
+      try {
+        for (let i = 0; i < rows.length; i += 100) await S.be.createApps(rows.slice(i, i + 100));
+        s.close();
+        await refresh();
+        notify(rows.length ? `Copied ${rows.length} into ${spaceLabel(M.space)}${skipped ? ` · ${skipped} already there` : ''}` : 'All of those are already saved there',
+          { app: 'Copy', type: rows.length ? 'ok' : '' });
+        if (S.mode === 'select') setMode('normal');
+      } catch (e) { alertBox({ title: 'Copy failed', message: e.message }); go.disabled = false; }
+    } else {
+      s.close();
+      const n = await updateMany(apps.map(a => a.id), a => {
+        const p = { folder: folderFor(a) };
+        if (spaceOf(a) !== M.space) { p.group_id = gid; if (!gid) p.user_id = S.user.id; }
+        return p;
+      });
+      if (n) notify(`Moved ${n} app${n > 1 ? 's' : ''}${M.space !== S.space ? ' to ' + spaceLabel(M.space) : ''}`, { app: 'Move', type: 'ok' });
+      if (S.mode === 'select') setMode('normal');
+    }
+  });
+
+  const s = openSheet({
+    title: apps.length === 1 ? apps[0].name : `${apps.length} apps`, full: true,
+    left: h('button', { class: 'link-btn', text: 'Cancel', onclick: () => s.close() }),
+    body: h('div', {}, body, h('div', { style: 'position:sticky;bottom:0;padding-top:8px;background:linear-gradient(transparent,var(--sheet) 30%)' }, go)),
+    onClose: () => S.live.delete(render),
+  });
+  S.live.add(render);
+  render();
+}
+
+// ════════════════════════════════════════════════════════════════
 //  Shared form pieces
 // ════════════════════════════════════════════════════════════════
+// Folder chooser used when creating / importing: No folder · existing folders · ＋ New
+function folderChips(get, set) {
+  const row = h('div', { class: 'chips' });
+  const draw = () => {
+    const list = [...new Set([...foldersOf(S.apps), ...(get() ? [get()] : [])])].sort((a, b) => a.localeCompare(b));
+    row.replaceChildren(
+      h('button', { type: 'button', class: 'chip' + (!get() ? ' on' : ''), text: 'No folder', onclick: () => { set(null); draw(); } }),
+      ...list.map(f => h('button', { type: 'button', class: 'chip' + (get() === f ? ' on' : ''), text: '📁 ' + f, onclick: () => { set(f); draw(); } })),
+      h('button', { type: 'button', class: 'chip add', text: '＋ New folder', onclick: async () => {
+        if (needsSchema()) return;
+        const v = await promptBox('New folder', 'Name the folder.', { placeholder: 'e.g. Main accounts', ok: 'Use', max: 30 });
+        if (v == null) return;
+        if (!validFolder(v)) { alertBox({ title: 'Folder name', message: '1–30 characters, without < > & " \'' }); return; }
+        set(v); draw();
+      } }));
+  };
+  draw();
+  return row;
+}
+
+// "Continue a series" chips: MilanoB10 · milanoab10 …
+function seriesChips(onPick) {
+  const list = G.findSeries(S.apps).slice(0, 10);
+  if (!list.length) return null;
+  return h('div', {},
+    h('div', { class: 'field-label', text: 'Continue a series' }),
+    h('div', { class: 'chips' }, list.map(sr => h('button', { type: 'button', class: 'chip series', title: `${sr.count} saved, highest #${sr.max}`, onclick: () => onPick(sr) },
+      h('b', { text: sr.nameBase ? sr.nameBase + sr.next : sr.bundleBase + sr.next }),
+      h('span', { text: sr.nameBase ? ` · ${sr.bundleBase}${sr.next}` : ' · any names' })))));
+}
 function cleanSuffix(v, prefix) {
   if (v.toLowerCase().startsWith(prefix.toLowerCase())) v = v.slice(prefix.length);
   return v.replace(/[^A-Za-z0-9-]/g, '');
@@ -594,9 +905,11 @@ function openDetail(id) {
     try { await S.be.updateApp(id, { icon: v }); await refresh(); } catch (e) { alertBox({ title: 'Could not change icon', message: e.message }); }
   });
 
+  const orgSub = h('div', { class: 'sub' });
   const render = () => {
     const a = appById(id);
     if (!a) { s.close(); return; }
+    orgSub.textContent = `${a.folder ? '📁 ' + a.folder : 'No folder'}${S.groups.length ? ' · ' + spaceLabel(a.group_id || 'personal') : ''}`;
     const j = S.jobByApp.get(id);
     const status = j && j.status === 'signing' ? 'Signing' : j && j.status === 'queued' ? 'Queued'
       : isOutdated(a) ? 'Needs update' : a.last_installed_at ? 'Up to date' : 'New';
@@ -639,6 +952,16 @@ function openDetail(id) {
       h('div', { class: 'field-label', text: 'Bundle ID' }), bundle.el,
       saveBtn,
       h('div', { class: 'field-label', text: 'Icon' }), picker,
+      h('div', { class: 'field-label', text: 'Organize' }),
+      h('div', { class: 'group' },
+        h('div', { class: 'row tap', onclick: () => openMove([id]) },
+          h('div', { class: 'row-icon', style: 'background:var(--blue)', text: '📁' }),
+          h('div', { class: 'grow' }, h('div', { class: 'title', text: S.groups.length ? 'Folder & space' : 'Folder' }), orgSub),
+          h('span', { class: 'chev', text: '›' })),
+        h('div', { class: 'row tap', onclick: () => openMove([id], { copy: true }) },
+          h('div', { class: 'row-icon', style: 'background:var(--purple)', text: '⧉' }),
+          h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Copy to…' }), h('div', { class: 'sub', text: 'Same name and bundle ID in another folder or space' })),
+          h('span', { class: 'chev', text: '›' }))),
       h('div', { style: 'height:14px' }),
       h('button', { class: 'btn red', text: 'Delete App', onclick: async () => { s.close(); await deleteApps([id]); } })),
     onClose: () => S.live.delete(render),
@@ -648,9 +971,13 @@ function openDetail(id) {
 }
 
 // ════════════════════════════════════════════════════════════════
-//  Create (single + bulk)
+//  Create (single + bulk + import)
 // ════════════════════════════════════════════════════════════════
-function openCreate() {
+// opts.folder: put new apps in this folder · opts.mode: 'single' | 'bulk' | 'import'
+function openCreate({ folder: startFolder = null, mode: startMode = 'single' } = {}) {
+  let folder = startFolder; // shared by all three tabs
+  const getFolder = () => folder, setFolder = v => { folder = v; };
+  const where = () => (curGroup() ? { group_id: curGroup() } : {});
   // ── single ──
   let icon = 'preset:' + PRESETS[0].key;
   const nextN = G.suggestStart(S.apps, prefs.nameBase, prefs.bundleBase);
@@ -672,7 +999,14 @@ function openCreate() {
     if (v) sync();
   }
   const single = h('div', {},
+    seriesChips(sr => {
+      name.input.value = sr.nameBase ? sr.nameBase + sr.next : G.guestName();
+      bundle.input.value = sr.bundleBase + sr.next;
+      if (prefs.matchBundle && bundle.input.value.toLowerCase() !== G.bundleFromName(name.input.value)) setMatch(false);
+      [name.el, bundle.el].forEach(el => { el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash'); });
+    }),
     h('div', { class: 'field-label', text: 'Icon' }), iconPicker(icon, v => { icon = v; }),
+    h('div', { class: 'field-label', text: 'Folder' }), folderChips(getFolder, setFolder),
     h('div', { class: 'field-label', text: 'App name' }), name.el,
     h('div', { class: 'field-label', text: 'Bundle ID' }), bundle.el,
     h('div', { class: 'group', style: 'margin-top:8px' }, h('div', { class: 'row' },
@@ -689,7 +1023,7 @@ function openCreate() {
     if (!G.validSuffix(b)) return shakeField(bundle.input);
     if (takenSuffixes().has(b.toLowerCase())) { shakeField(bundle.input); notify('That bundle ID already exists', { type: 'error' }); return; }
     try {
-      const rows = await S.be.createApps([{ name: n, bundle_prefix: prefs.bundlePrefix, bundle_suffix: b, icon }]);
+      const rows = await S.be.createApps([{ name: n, bundle_prefix: prefs.bundlePrefix, bundle_suffix: b, icon, ...where(), ...(folder ? { folder } : {}) }]);
       s.close();
       notify(`Created ${n}`, { app: 'New app', icon: iconSrc(icon), type: 'ok' });
       if (install) { await enqueue(rows.map(r => r.id)); openQueue(); } else refresh();
@@ -738,7 +1072,7 @@ function openCreate() {
     }
     createN.disabled = createInstallN.disabled = true;
     try {
-      const rows = await S.be.createApps(B.rows.map(r => ({ name: r.name, bundle_prefix: prefs.bundlePrefix, bundle_suffix: r.bundle_suffix, icon: r.icon })));
+      const rows = await S.be.createApps(B.rows.map(r => ({ name: r.name, bundle_prefix: prefs.bundlePrefix, bundle_suffix: r.bundle_suffix, icon: r.icon, ...where(), ...(folder ? { folder } : {}) })));
       s.close();
       notify(`Created ${rows.length} apps`, { app: 'Bulk create', icon: GIF, type: 'ok' });
       if (install) { await enqueue(rows.map(r => r.id)); openQueue(); } else refresh();
@@ -749,32 +1083,127 @@ function openCreate() {
   }
 
   const bundleBaseRow = h('div', { class: 'field' }, h('span', { class: 'prefix', text: prefs.bundlePrefix }), bundleBaseIn, h('span', { class: 'prefix', text: '+ …' }));
+  const nameSeg = seg([{ label: 'Numbered', value: 'seq' }, { label: 'Guest names', value: 'guest' }], B.nameMode, v => { B.nameMode = v; replan(); });
+  const bundleSeg = seg([{ label: 'Numbered', value: 'seq' }, { label: 'Match name', value: 'match' }, { label: 'Random', value: 'random' }], B.bundleMode, v => { B.bundleMode = v; replan(); });
   const bulk = h('div', { class: 'hidden' },
+    seriesChips(sr => {
+      B.nameMode = sr.nameBase ? 'seq' : 'guest';
+      if (sr.nameBase) B.nameBase = nameBaseIn.value = sr.nameBase;
+      B.bundleMode = 'seq';
+      B.bundleBase = bundleBaseIn.value = sr.bundleBase;
+      B.start = sr.next; startIn.value = sr.next;
+      nameSeg.setValue(B.nameMode); bundleSeg.setValue('seq');
+      replan();
+      preview.classList.remove('flash'); void preview.offsetWidth; preview.classList.add('flash');
+    }),
     h('div', { class: 'group' }, h('div', { class: 'row' }, h('div', { class: 'grow title', text: 'How many' }), stepper(B.count, 1, 50, v => { B.count = v; replan(); }))),
     h('div', { class: 'field-label', text: 'Names' }),
-    seg([{ label: 'Numbered', value: 'seq' }, { label: 'Guest names', value: 'guest' }], B.nameMode, v => { B.nameMode = v; replan(); }),
+    nameSeg,
     nameBaseRow,
     h('div', { class: 'field-label', text: 'Bundle IDs' }),
-    seg([{ label: 'Numbered', value: 'seq' }, { label: 'Match name', value: 'match' }, { label: 'Random', value: 'random' }], B.bundleMode, v => { B.bundleMode = v; replan(); }),
+    bundleSeg,
     bundleBaseRow,
     startRow,
     h('div', { class: 'field-label', text: 'Icon' }), iconPicker(B.icon, v => { B.icon = v; replan(); }, { allowMix: true }),
+    h('div', { class: 'field-label', text: 'Folder' }), folderChips(getFolder, setFolder),
     h('div', { class: 'group-title', style: 'margin-top:14px' }, h('span', { text: 'Preview' }), h('button', { class: 'link-btn', text: '🔀 Shuffle', onclick: replan })),
     preview,
     h('div', { class: 'btn-row' }, createN, createInstallN));
   replan();
 
-  const modeSeg = seg([{ label: 'Single', value: 'single' }, { label: 'Bulk', value: 'bulk' }], 'single', v => {
+  // ── import (files) ──
+  const imp = { rows: [], errors: [] };
+  const impList = h('div');
+  const impGo = h('button', { class: 'btn gray', onclick: () => importNow(false) });
+  const impGoInstall = h('button', { class: 'btn', onclick: () => importNow(true) });
+  const fileIn = h('input', { type: 'file', multiple: true, class: 'hidden',
+    accept: '.json,.zip,.csv,.txt,.plist,application/json,application/zip,text/plain,text/csv',
+    onchange: () => { const f = [...fileIn.files]; fileIn.value = ''; addFiles(f); } });
+  const drop = h('div', { class: 'drop-zone', onclick: () => fileIn.click() },
+    h('div', { class: 'dz-icon', text: '⬆' }),
+    h('div', { class: 'dz-title', text: 'Choose files or drop them here' }),
+    h('div', { class: 'dz-sub', text: '.json backups · .zip app backups (manifest.json) · .csv / .txt lists: Name, bundle ID · .plist' }));
+  drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('over'); });
+  drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+  drop.addEventListener('drop', e => { e.preventDefault(); drop.classList.remove('over'); addFiles([...e.dataTransfer.files]); });
+  async function addFiles(files) {
+    if (!files.length) return;
+    drop.classList.add('busy');
+    const { rows, errors } = await readImportFiles(files, { defaultPrefix: prefs.bundlePrefix, bundleFromName: G.bundleFromName });
+    drop.classList.remove('busy');
+    imp.errors.push(...errors);
+    rows.forEach(r => imp.rows.push({ ...r, on: true }));
+    renderImp();
+  }
+  const keyOf = r => (r.bundle_prefix + r.bundle_suffix).toLowerCase();
+  const problem = (r, i) => {
+    if (!G.validName(r.name)) return 'Name not valid';
+    if (!G.validSuffix(r.bundle_suffix)) return 'Bundle ID not valid';
+    if (S.apps.some(a => fullBundle(a).toLowerCase() === keyOf(r))) return 'Already saved';
+    if (imp.rows.findIndex(o => keyOf(o) === keyOf(r)) !== i) return 'Listed twice';
+    return '';
+  };
+  function renderImp() {
+    const ok = imp.rows.filter((r, i) => !problem(r, i) && r.on).length;
+    setKids(impList,
+      imp.errors.length > 0 && h('div', { class: 'group', style: 'padding:10px 14px;color:var(--red);font-size:13px' }, imp.errors.map(e => h('div', { text: '⚠️ ' + e }))),
+      imp.rows.length > 0 && h('div', { class: 'group-title' }, h('span', { text: `Found ${imp.rows.length}` }),
+        h('button', { class: 'link-btn', style: 'font-size:13px', text: 'Clear', onclick: () => { imp.rows = []; imp.errors = []; renderImp(); } })),
+      imp.rows.length > 0 && h('div', { class: 'group' }, imp.rows.map((r, i) => {
+        const p = problem(r, i);
+        return h('div', { class: 'row' + (p ? '' : ' tap'), onclick: () => { if (p) return; r.on = !r.on; renderImp(); } },
+          h('div', { class: 'check-circle' + (!p && r.on ? ' on' : ''), style: p ? 'opacity:.3' : '' }),
+          h('div', { class: 'grow' },
+            h('div', { class: 'title', text: r.name || '(no name)' }),
+            h('div', { class: 'sub mono', text: r.bundle_prefix + r.bundle_suffix }),
+            h('div', { class: 'sub', style: p ? 'color:var(--orange)' : '', text: p || [r.folder && '📁 ' + r.folder, r.source].filter(Boolean).join(' · ') })));
+      })));
+    impGo.textContent = `Import ${ok}`;
+    impGoInstall.textContent = `Import & Install ${ok}`;
+    impGo.disabled = impGoInstall.disabled = !ok;
+  }
+  async function importNow(install) {
+    const rows = imp.rows.filter((r, i) => !problem(r, i) && r.on).map(r => ({
+      name: r.name, bundle_prefix: r.bundle_prefix, bundle_suffix: r.bundle_suffix,
+      icon: r.icon || 'preset:' + PRESETS[0].key, last_installed_at: r.last_installed_at || null, installs: r.installs || 0,
+      ...(r.created_at ? { created_at: r.created_at } : {}), ...where(),
+      ...((folder || r.folder) && S.schemaOk ? { folder: folder || r.folder } : {}),
+    }));
+    if (!rows.length) return;
+    impGo.disabled = impGoInstall.disabled = true;
+    try {
+      const made = [];
+      for (let i = 0; i < rows.length; i += 100) made.push(...await S.be.createApps(rows.slice(i, i + 100)));
+      s.close();
+      notify(`Imported ${made.length} app${made.length > 1 ? 's' : ''}`, { app: 'Import', type: 'ok' });
+      if (install) { await enqueue(made.map(r => r.id)); openQueue(); } else refresh();
+    } catch (e) { alertBox({ title: 'Import failed', message: e.message }); renderImp(); }
+  }
+  const importPane = h('div', { class: 'hidden' },
+    drop, fileIn,
+    h('div', { class: 'field-label', text: 'Put them in a folder' }), folderChips(getFolder, setFolder),
+    h('div', { class: 'group-foot', style: 'margin:4px 4px 14px', text: 'Folders saved in a file are kept unless you pick one here.' }),
+    impList,
+    h('div', { class: 'btn-row' }, impGo, impGoInstall));
+  renderImp();
+
+  const titles = { single: 'New App', bulk: 'Bulk Create', import: 'Import Apps' };
+  const showMode = v => {
     single.classList.toggle('hidden', v !== 'single');
     bulk.classList.toggle('hidden', v !== 'bulk');
-    s.setTitle(v === 'single' ? 'New App' : 'Bulk Create');
-  });
+    importPane.classList.toggle('hidden', v !== 'import');
+    s.setTitle(titles[v]);
+  };
+  const modeSeg = seg([{ label: 'Single', value: 'single' }, { label: 'Bulk', value: 'bulk' }, { label: 'Import', value: 'import' }], startMode, showMode);
 
   const s = openSheet({
-    title: 'New App', full: true,
+    title: titles[startMode], full: true,
     left: h('button', { class: 'link-btn', text: 'Cancel', onclick: () => s.close() }),
-    body: h('div', {}, modeSeg, single, bulk),
+    body: h('div', {}, modeSeg,
+      curGroup() && h('div', { class: 'where-chip' }, `👥 New apps go into the shared group "${spaceLabel(S.space)}"`),
+      single, bulk, importPane),
   });
+  showMode(startMode);
 }
 
 // ════════════════════════════════════════════════════════════════
@@ -970,14 +1399,37 @@ function openSettings() {
     return h('div', { class: 'row' }, h('div', { class: 'title', style: 'flex:0 0 120px', text: label }), input);
   };
 
-  const importInput = h('input', { type: 'file', accept: '.json,application/json', class: 'hidden', onchange: () => importJson(importInput) });
+  const groupsBox = h('div');
+  const renderGroups = () => setKids(groupsBox,
+    h('div', { class: 'group-title', text: 'Shared groups' }),
+    !S.schemaOk
+      ? h('div', { class: 'group' }, h('div', { class: 'row tap', onclick: needsSchema },
+        h('div', { class: 'row-icon', style: 'background:var(--orange)', text: '!' }),
+        h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Needs a database update' }), h('div', { class: 'sub', text: 'Re-run supabase/schema.sql to turn on groups and folders' })),
+        h('span', { class: 'chev', text: '›' })))
+      : h('div', { class: 'group' },
+        ...S.groups.map(g => h('div', { class: 'row tap', onclick: () => openGroup(g.id) },
+          h('div', { class: 'row-icon', style: 'background:var(--purple)', text: '👥' }),
+          h('div', { class: 'grow' }, h('div', { class: 'title', text: g.name }),
+            h('div', { class: 'sub', text: `${g.members.length} ${g.members.length === 1 ? 'person' : 'people'} · ${S.allApps.filter(a => a.group_id === g.id).length} apps${S.space === g.id ? ' · showing now' : ''}` })),
+          h('span', { class: 'chev', text: '›' }))),
+        h('div', { class: 'row tap', onclick: createGroupFlow },
+          h('div', { class: 'row-icon', style: 'background:var(--green)', text: '＋' }),
+          h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Create a group' }), h('div', { class: 'sub', text: 'Share apps with your other accounts or other people' })),
+          h('span', { class: 'chev', text: '›' })),
+        h('div', { class: 'row tap', onclick: joinGroupFlow },
+          h('div', { class: 'row-icon', style: 'background:var(--blue)', text: '🔑' }),
+          h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Join with an invite code' }), h('div', { class: 'sub', text: 'Sign in with the other account and enter the code from the group' })),
+          h('span', { class: 'chev', text: '›' }))));
+  renderGroups();
 
   body.append(
     h('div', { class: 'big-title', text: 'Settings' }),
     h('div', { class: 'group' }, h('div', { class: 'row' },
       h('img', { src: PRESETS[0].src, alt: '', style: 'width:54px;height:54px;border-radius:50%;object-fit:cover' }),
       h('div', { class: 'grow' }, h('div', { class: 'title', style: 'font-weight:600', text: S.user.email || 'Signed in' }),
-        h('div', { class: 'sub', text: `${S.apps.length} apps · ${S.be.demo ? 'Demo mode' : 'Synced to your database'}` })))),
+        h('div', { class: 'sub', text: `${S.apps.length} apps · ${S.be.demo ? 'Demo mode: only saved in this browser' : 'Synced to your database'}` }),
+        !S.be.demo && h('div', { class: 'sub', text: `Account ID ${accountCode(S.user.id)} · ${signInMethod(S.user)}` })))),
 
     h('div', { class: 'group-title', text: 'Companion' }),
     h('div', { class: 'group' },
@@ -989,11 +1441,12 @@ function openSettings() {
         h('div', { class: 'row-icon', style: 'background:var(--orange)', text: '🎲' }),
         h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Demo companion' }), h('div', { class: 'sub', text: 'Pretend-sign queued apps so you can try the queue' })),
         toggle(S.be.simulating, v => { S.be.simulating = v; S.tickers.forEach(f => f()); })),
-      h('div', { class: 'row' },
+      h('div', { class: 'row tap', onclick: () => applyUpdate() },
         h('div', { class: 'row-icon', style: 'background:var(--gray, #8e8e93)', text: 'ℹ︎' }),
-        h('div', { class: 'grow' }, h('div', { class: 'title', text: 'iGo version' }), h('div', { class: 'sub', text: 'iGo Companion shows its own version and whether it matches this one' })),
+        h('div', { class: 'grow' }, h('div', { class: 'title', text: 'iGo version' }), h('div', { class: 'sub', text: 'Tap to reload the newest copy. The companion shows whether it matches.' })),
         h('b', { text: VERSION, style: 'font-variant-numeric:tabular-nums' }))),
     linksBox,
+    groupsBox,
 
     h('div', { class: 'group-title', text: 'Defaults for new apps' }),
     h('div', { class: 'group' },
@@ -1005,18 +1458,125 @@ function openSettings() {
     h('div', { class: 'group-title', text: 'Your data' }),
     h('div', { class: 'group' },
       h('div', { class: 'row tap', onclick: exportJson },
-        h('div', { class: 'row-icon', style: 'background:var(--blue)', text: '⬇' }), h('div', { class: 'grow title', text: 'Export apps (JSON)' }), h('span', { class: 'chev', text: '›' })),
-      h('div', { class: 'row tap', onclick: () => importInput.click() },
+        h('div', { class: 'row-icon', style: 'background:var(--blue)', text: '⬇' }),
+        h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Export apps (JSON)' }), h('div', { class: 'sub', text: `The ${S.apps.length} apps in ${spaceLabel(S.space)}, with folders` })),
+        h('span', { class: 'chev', text: '›' })),
+      h('div', { class: 'row tap', onclick: () => { s.close(); openCreate({ mode: 'import' }); } },
         h('div', { class: 'row-icon', style: 'background:var(--blue)', text: '⬆' }),
-        h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Import apps (JSON)' }), h('div', { class: 'sub', text: 'iGo exports and older saved-apps backups both work' })),
+        h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Import apps' }), h('div', { class: 'sub', text: 'JSON backups, .zip app backups, CSV / TXT lists' })),
         h('span', { class: 'chev', text: '›' }))),
-    importInput,
 
     h('button', { class: 'btn red', text: 'Sign Out', onclick: async () => { s.close(); await S.be.signOut(); } }),
     h('div', { class: 'group-foot', style: 'text-align:center;margin-top:14px', text: `iGo ${VERSION}` }));
 
-  const s = openSheet({ full: true, right: h('button', { class: 'link-btn', text: 'Done', onclick: () => s.close() }), body });
+  const s = openSheet({ full: true, right: h('button', { class: 'link-btn', text: 'Done', onclick: () => s.close() }), body, onClose: () => S.live.delete(renderGroups) });
+  S.live.add(renderGroups);
   renderLinks();
+}
+
+// ════════════════════════════════════════════════════════════════
+//  Shared groups
+// ════════════════════════════════════════════════════════════════
+const fmtCode = c => (c && c.length === 8 ? c.slice(0, 4) + '-' + c.slice(4) : c || '');
+
+function openGroups() {
+  if (needsSchema()) return;
+  openSettings();
+}
+
+async function createGroupFlow() {
+  if (needsSchema()) return;
+  const name = await promptBox('New shared group', 'Everyone who joins sees and edits the apps in it. Each person keeps their own install queue.', { placeholder: 'e.g. Family accounts', ok: 'Create' });
+  if (name == null) return;
+  if (!G.validName(name)) { alertBox({ title: 'Group name', message: '1–40 characters, without < > & " \'' }); return; }
+  try {
+    const g = await S.be.createGroup(name);
+    await refresh();
+    openGroup(g.id, { fresh: true });
+  } catch (e) { alertBox({ title: 'Could not create the group', message: e.message }); }
+}
+
+async function joinGroupFlow() {
+  if (needsSchema()) return;
+  const code = await promptBox('Join a group', 'Enter the invite code shown in the group on the other account (Settings → Shared groups).', { placeholder: 'ABCD-EFGH', ok: 'Join', max: 12 });
+  if (!code) return;
+  try {
+    const g = await S.be.joinGroup(code);
+    await refresh();
+    document.querySelectorAll('.sheet-layer > *').forEach(n => n.remove());
+    switchSpace(g.id);
+    confetti();
+    notify(`You joined ${g.name}`, { app: 'Shared group', type: 'ok' });
+  } catch (e) { alertBox({ title: 'Could not join', message: e.message }); }
+}
+
+function openGroup(gid, { fresh = false } = {}) {
+  const body = h('div');
+  const me = () => S.user.id;
+  const render = () => {
+    const g = S.groups.find(x => x.id === gid);
+    if (!g) { s.close(); return; }
+    const owner = g.members.some(m => m.user_id === me() && m.role === 'owner');
+    const apps = S.allApps.filter(a => a.group_id === gid);
+    const personal = S.allApps.filter(a => !a.group_id);
+    setKids(body,
+      h('div', { class: 'big-title', text: g.name }),
+      h('div', { class: 'group-foot', style: 'margin:-6px 4px 16px', text: `${apps.length} shared apps · ${g.members.length} ${g.members.length === 1 ? 'person' : 'people'}` }),
+      fresh && g.members.length === 1 && h('div', { class: 'group', style: 'padding:12px 14px;font-size:13.5px;line-height:1.45' },
+        '🎉 Group created. Sign in to iGo with your other Google account, open Settings → Shared groups → Join with an invite code, and enter the code below.'),
+      h('div', { class: 'group-title', text: 'Invite code' }),
+      h('div', { class: 'group' }, h('div', { class: 'row' },
+        h('div', { class: 'grow invite-code', text: fmtCode(g.invite_code) }),
+        h('button', { class: 'btn small', text: 'Copy', onclick: async () => notify(await copyText(fmtCode(g.invite_code)) ? 'Invite code copied' : 'Copy failed', { app: g.name }) }),
+        owner && h('button', { class: 'btn small gray', style: 'margin-left:6px', text: 'Reset', title: 'Make a new code (the old one stops working)', onclick: async () => {
+          if (!await confirmBox('Reset the invite code?', 'The old code stops working. People already in the group stay in.', 'Reset')) return;
+          try { await S.be.resetInvite(gid); await refresh(); } catch (e) { alertBox({ title: 'Could not reset', message: e.message }); }
+        } }))),
+      h('div', { class: 'group-title', text: 'People' }),
+      h('div', { class: 'group' }, g.members.map(m => h('div', { class: 'row' },
+        h('div', { class: 'row-icon', style: `background:${m.role === 'owner' ? 'var(--orange)' : 'var(--cell-2)'}`, text: m.role === 'owner' ? '★' : '👤' }),
+        h('div', { class: 'grow' }, h('div', { class: 'title', text: (m.email || 'Member') + (m.user_id === me() ? ' (you)' : '') }),
+          h('div', { class: 'sub', text: `${m.role === 'owner' ? 'Owner' : 'Member'} · joined ${relTime(m.joined_at)}` })),
+        owner && m.user_id !== me() && h('button', { class: 'btn small red', text: 'Remove', onclick: async () => {
+          if (!await confirmBox(`Remove ${m.email || 'this person'}?`, 'They stop seeing the shared apps. Apps stay in the group.', 'Remove', true)) return;
+          try { await S.be.removeMember(gid, m.user_id); await refresh(); } catch (e) { alertBox({ title: 'Could not remove', message: e.message }); }
+        } })))),
+      h('div', { class: 'group' },
+        h('div', { class: 'row tap', onclick: () => { s.close(); document.querySelectorAll('.sheet-layer > *').forEach(n => n.remove()); switchSpace(gid); } },
+          h('div', { class: 'row-icon', style: 'background:var(--purple)', text: '👥' }),
+          h('div', { class: 'grow title', text: S.space === gid ? 'Showing this group on the home screen' : 'Show this group on the home screen' }),
+          h('span', { class: 'chev', text: '›' })),
+        personal.length > 0 && h('div', { class: 'row tap', onclick: () => openMove(personal.map(a => a.id), { copy: true, target: gid }) },
+          h('div', { class: 'row-icon', style: 'background:var(--green)', text: '⧉' }),
+          h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Copy my personal apps in…' }), h('div', { class: 'sub', text: `Share any of your ${personal.length} personal apps; your own copies stay` })),
+          h('span', { class: 'chev', text: '›' })),
+        apps.length > 0 && h('div', { class: 'row tap', onclick: () => openMove(apps.map(a => a.id), { copy: true, target: 'personal' }) },
+          h('div', { class: 'row-icon', style: 'background:var(--blue)', text: '⧉' }),
+          h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Copy group apps to Personal…' }), h('div', { class: 'sub', text: 'Keep your own copies in your own folders' })),
+          h('span', { class: 'chev', text: '›' })),
+        owner && h('div', { class: 'row tap', onclick: async () => {
+          const v = await promptBox('Rename group', '', { value: g.name, ok: 'Save' });
+          if (!v || v === g.name) return;
+          if (!G.validName(v)) { alertBox({ title: 'Group name', message: '1–40 characters, without < > & " \'' }); return; }
+          try { await S.be.renameGroup(gid, v); await refresh(); } catch (e) { alertBox({ title: 'Could not rename', message: e.message }); }
+        } }, h('div', { class: 'row-icon', style: 'background:var(--cell-2)', text: '✎' }), h('div', { class: 'grow title', text: 'Rename group' }), h('span', { class: 'chev', text: '›' }))),
+      h('button', { class: 'btn red', style: 'margin-top:4px', text: 'Leave group', onclick: async () => {
+        const last = g.members.length === 1;
+        if (!await confirmBox(`Leave ${g.name}?`, last
+          ? 'You are the last person in it, so the group is removed and its apps move back to whoever created them (as personal apps).'
+          : 'You stop seeing its apps. Copy any you want to keep to Personal first.', 'Leave', true)) return;
+        try { await S.be.leaveGroup(gid); s.close(); await refresh(); notify(`Left ${g.name}`, { app: 'Shared group' }); }
+        catch (e) { alertBox({ title: 'Could not leave', message: e.message }); }
+      } }),
+      owner && g.members.length > 1 && h('button', { class: 'link-btn', style: 'display:block;margin:12px auto;color:var(--red)', text: 'Delete group for everyone', onclick: async () => {
+        if (!await confirmBox(`Delete ${g.name} for everyone?`, 'Its apps go back to whoever created them, as personal apps. Others lose access.', 'Delete', true)) return;
+        try { await S.be.deleteGroup(gid); s.close(); await refresh(); notify(`Deleted ${g.name}`, { app: 'Shared group' }); }
+        catch (e) { alertBox({ title: 'Could not delete', message: e.message }); }
+      } }));
+  };
+  const s = openSheet({ full: true, right: h('button', { class: 'link-btn', text: 'Done', onclick: () => s.close() }), body, onClose: () => S.live.delete(render) });
+  S.live.add(render);
+  render();
 }
 
 async function makeLink() {
@@ -1025,7 +1585,7 @@ async function makeLink() {
     const box = h('div', { class: 'code-box', style: 'margin-top:12px;text-align:left', text: code });
     const v = await alertBox({
       title: 'Link code',
-      message: 'In iGo Companion open Settings → Link account and paste this code. Anyone with it can read and change your apps, so keep it private.',
+      message: `In iGo Companion open Settings → Link account and paste this code. It links to Account ID ${accountCode(S.user.id)}: the companion will show the same ID. Anyone with it can read and change your apps, so keep it private.`,
       content: box,
       buttons: [{ text: 'Close', value: false }, { text: 'Copy', value: true, bold: true }],
     });
@@ -1039,7 +1599,8 @@ async function makeLink() {
 function exportJson() {
   const data = {
     igo: 1, exportedAt: new Date().toISOString(),
-    apps: S.apps.map(a => ({ name: a.name, bundle_prefix: a.bundle_prefix, bundle_suffix: a.bundle_suffix, icon: a.icon, last_installed_at: a.last_installed_at, installs: a.installs, created_at: a.created_at })),
+    space: spaceLabel(S.space),
+    apps: S.apps.map(a => ({ name: a.name, bundle_prefix: a.bundle_prefix, bundle_suffix: a.bundle_suffix, icon: a.icon, folder: a.folder || null, last_installed_at: a.last_installed_at, installs: a.installs, created_at: a.created_at })),
   };
   const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
   const link = h('a', { href: url, download: `igo-apps-${new Date().toISOString().slice(0, 10)}.json` });
@@ -1050,37 +1611,6 @@ function exportJson() {
   notify(`Exported ${S.apps.length} apps`, { app: 'Export', type: 'ok' });
 }
 
-async function importJson(input) {
-  const file = input.files && input.files[0];
-  input.value = '';
-  if (!file) return;
-  try {
-    const data = JSON.parse(await file.text());
-    const list = Array.isArray(data) ? data : data.apps;
-    if (!Array.isArray(list)) throw new Error('No "apps" list found in that file');
-    const taken = new Set(S.apps.map(a => fullBundle(a).toLowerCase()));
-    const rows = [];
-    for (const x of list) {
-      if (!x || typeof x.name !== 'string') continue;
-      const prefix = x.bundle_prefix || x.prefix || prefs.bundlePrefix;
-      const suffix = x.bundle_suffix || x.suffix;
-      if (!G.validName(x.name.slice(0, 40)) || !G.validSuffix(suffix)) continue;
-      const k = (prefix + suffix).toLowerCase();
-      if (taken.has(k)) continue;
-      taken.add(k);
-      const last = x.last_installed_at || (x.lastInstalled ? new Date(x.lastInstalled).toISOString() : null);
-      const created = x.created_at || (x.created ? new Date(x.created).toISOString() : undefined);
-      rows.push({ name: x.name.slice(0, 40), bundle_prefix: prefix, bundle_suffix: suffix, icon: typeof x.icon === 'string' ? x.icon : 'preset:' + PRESETS[0].key,
-        last_installed_at: last, installs: Number(x.installs) || 0, ...(created ? { created_at: created } : {}) });
-    }
-    if (!rows.length) { alertBox({ title: 'Nothing new to import', message: 'Every app in that file is already saved (or the file had none).' }); return; }
-    for (let i = 0; i < rows.length; i += 100) await S.be.createApps(rows.slice(i, i + 100));
-    await refresh();
-    notify(`Imported ${rows.length} apps`, { app: 'Import', type: 'ok' });
-  } catch (e) {
-    alertBox({ title: 'Import failed', message: e.message });
-  }
-}
 
 // ════════════════════════════════════════════════════════════════
 //  Ticker: clock, island, live progress
