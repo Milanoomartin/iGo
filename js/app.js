@@ -112,23 +112,34 @@ const shortcutName = a => (prefs.openTemplate || 'Open {name}').replace(/\{name\
 const backUrl = a => `${location.origin}${location.pathname}#open-setup=${encodeURIComponent(a.id)}`;
 const openUrlFor = a => (a.open_url && /^[a-z][a-z0-9+.-]*:/i.test(a.open_url) && !/^(javascript|data|vbscript):/i.test(a.open_url) ? a.open_url
   : `shortcuts://x-callback-url/run-shortcut?name=${encodeURIComponent(shortcutName(a))}&input=text&text=${encodeURIComponent(a.name)}&x-error=${encodeURIComponent(backUrl(a))}`);
-const shortcutReady = a => !!(prefs.openReady || {})[a.id] || (prefs.openSetupSeen && !prefs.openReady); // openSetupSeen = before 1.8
+// Only an app you confirmed ("I've made it") goes straight to Shortcuts; every other one shows the setup first.
+const shortcutReady = a => !!(prefs.openReady || {})[a.id];
 function markShortcutReady(a, v = true) { prefs.openReady = { ...(prefs.openReady || {}), [a.id]: v }; if (!v) delete prefs.openReady[a.id]; savePrefs(); }
 // what gets copied: the Shortcut's exact name (paste it as the name), or a full prompt for Siri / ChatGPT
 const shortcutPrompt = a => `Create a shortcut in the Shortcuts app named "${shortcutName(a)}" with exactly one action: Open App → ${a.name} (the copy named "${a.name}" on my home screen). Turn off "Show When Run".`;
+// the small button under Open: copy "Open X" and jump to a new shortcut in Shortcuts
+async function copyShortcutName(a) {
+  const name = shortcutName(a);
+  const ok = await copyText(name);
+  notify(ok ? `Copied “${name}”. In Shortcuts: Add Action → Open App → ${a.name}, then rename → Paste` : 'Copy failed', { app: a.name, icon: iconSrc(a.icon), type: ok ? 'ok' : 'error' });
+  if (ok && isIOS()) setTimeout(() => { location.href = 'shortcuts://create-shortcut'; }, 900);
+}
+const shortcutTools = a => !a.open_url && h('div', { class: 'open-tools' },
+  h('button', { class: 'mini-btn green', onclick: e => { e.stopPropagation(); copyShortcutName(a); } }, `⧉ Copy “${shortcutName(a)}”`),
+  h('button', { class: 'mini-btn', text: 'Set up…', onclick: e => { e.stopPropagation(); document.querySelectorAll('.ctx-layer').forEach(n => n.remove()); openAppGuide(a); } }));
 function openApp(a) {
-  if (!a.open_url && !shortcutReady(a)) { openAppGuide(a); return; }
+  if (!a.open_url && !shortcutReady(a)) { copyText(shortcutName(a)); openAppGuide(a, { copiedName: true }); return; }
   if (!isIOS() && !a.open_url) {
     alertBox({ title: 'Open App works on iPhone', message: `On your iPhone, Open runs the Shortcut “${shortcutName(a)}”, which opens ${a.name}. This browser isn't an iPhone, so there's nothing to open here.` });
     return;
   }
   location.href = openUrlFor(a);
 }
-function openAppGuide(a, { missing = false } = {}) {
+function openAppGuide(a, { missing = false, copiedName = false } = {}) {
   const name = shortcutName(a);
   const step = (n, title, sub) => h('div', { class: 'row' }, h('div', { class: 'row-icon', style: 'background:var(--blue)', text: String(n) }),
     h('div', { class: 'grow' }, h('div', { class: 'title', text: title }), sub && h('div', { class: 'sub', text: sub })));
-  const copied = h('div', { class: 'copied-note' });
+  const copied = h('div', { class: 'copied-note' + (copiedName ? ' show' : '') }, copiedName ? `✓ “${name}” is already copied` : '');
   const copyThen = async (text, what, go) => {
     await copyText(text);
     copied.textContent = `✓ Copied ${what}`;
@@ -991,6 +1002,7 @@ function openContextMenu(el, item, ctx) {
       h('div', { class: 'ctx-sec' },
         h('div', { class: 'ctx-title' }, h('b', { text: a.name }), h('span', { text: accts.length ? `${accts.length} account${accts.length > 1 ? 's' : ''}` : 'No accounts yet' })),
         a.last_installed_at && h('button', { class: 'ctx-open', onclick: () => { close(); openApp(a); } }, h('span', { text: '▶' }), ' Open App'),
+        a.last_installed_at && shortcutTools(a),
         accts.slice(0, 4).map(p => h('div', { class: 'ctx-acct', onclick: () => { close(); openAccounts(a.id); } },
           avatarEl(p, 30),
           h('div', { class: 'grow' }, h('div', { class: 'an', text: p.name || 'Unnamed account' }), p.mgo_code && h('div', { class: 'ac mono', text: p.mgo_code })),
@@ -1515,6 +1527,7 @@ function openDetail(id) {
           h('div', {}, h('b', { text: String(a.installs || 0) }), h('span', { text: 'Installs' })),
           h('div', {}, h('b', { text: status, style: status === 'Needs update' ? 'color:var(--orange)' : status === 'Up to date' ? 'color:var(--green)' : '' }), h('span', { text: 'Status' })))),
       a.last_installed_at && h('button', { class: 'btn open-app', onclick: () => openApp(a) }, h('span', { class: 'play', text: '▶' }), `Open ${a.name}`),
+      a.last_installed_at && shortcutTools(a),
       action,
       (() => {
         const v = appVersion(a), bAt = appBuildAt(a), out = isOutdated(a);

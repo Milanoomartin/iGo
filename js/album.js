@@ -116,7 +116,7 @@ export function stickerCard(s, count, { onclick, delay = null, mini = false, bad
 // edit mode: tap the card = +1, with a − n + bar under it (0 = missing, 1 = have, 2+ = extras)
 function editCard(s, n, pid, { mini = false } = {}) {
   return h('div', { class: 'stk-ed' + (mini ? ' mini' : '') },
-    stickerCard(s, n, { mini, onclick: () => setCount(pid, s.i, n + 1) }),
+    stickerCard(s, n, { mini, onclick: () => setCount(pid, s.i, n + 1), badge: !n ? planMark(s.i, pid, 'in') : n > 1 ? planMark(s.i, pid, 'out') : null }),
     h('div', { class: 'ed-bar' + (n ? ' have' : '') + (n > 1 ? ' extra' : '') },
       h('button', { type: 'button', text: '−', 'aria-label': 'One less', disabled: !n, onclick: () => setCount(pid, s.i, n - 1) }),
       h('b', { text: n ? (n > 1 ? `+${n - 1}` : '✓') : '0' }),
@@ -124,6 +124,23 @@ function editCard(s, n, pid, { mini = false } = {}) {
 }
 
 // small round faces of the accounts that can give / need a sticker
+// open trades (planned or sent) of sticker i coming in to / going out from this account
+const tradesFor = (i, pid, dir) => openTrades().filter(t => t.sticker === i && (dir === 'in' ? t.to_profile === pid : t.from_profile === pid));
+const shortDay = t => {
+  if (t.status === 'sent') return 'sent';
+  const k = tradeDay(t), d = dayLabel(k);
+  return d === 'Today' || d === 'Tomorrow' ? d : new Date(k + 'T12:00:00').toLocaleDateString(undefined, { weekday: 'short' });
+};
+// "📥 [avatar] Today" on a missing card (a trade will bring it), "📤 [avatar] Tue" on an extra (you'll send one)
+function planMark(i, pid, dir) {
+  const list = tradesFor(i, pid, dir);
+  if (!list.length) return null;
+  const t = list.slice().sort((a, b) => tradeDay(a).localeCompare(tradeDay(b)))[0];
+  const other = acct(dir === 'in' ? t.from_profile : t.to_profile);
+  return h('div', { class: 'stk-plan ' + dir, title: `${dir === 'in' ? 'Coming from' : 'Going to'} ${acctName(other)} · ${t.status === 'sent' ? 'sent' : dayLabel(tradeDay(t))}` },
+    h('span', { class: 'ar', text: dir === 'in' ? '📥' : '📤' }), other && X.avatarEl(other, 14),
+    h('span', { text: shortDay(t) }), list.length > 1 && h('b', { text: '×' + list.length }));
+}
 function faces(list, cls) {
   if (!list.length) return null;
   return h('div', { class: 'faces ' + cls }, list.slice(0, 3).map(p => X.avatarEl(p, 18)), list.length > 3 && h('b', { text: '+' + (list.length - 3) }));
@@ -251,8 +268,13 @@ export function openAlbum({ profileId = null, tab = null } = {}) {
     return h('div', { class: 'set-grid' }, SETS.map((set, k) => {
       const n = setHave(counts, set), done = n === 9;
       const can = !done && set.stickers.some(s => !(counts[s.i] > 0) && donors(s.i, pid).length);
+      const ins = set.stickers.filter(s => !(counts[s.i] > 0) && tradesFor(s.i, pid, 'in').length).length;
+      const outs = set.stickers.reduce((n, s) => n + tradesFor(s.i, pid, 'out').length, 0);
       return h('button', { type: 'button', class: 'set-tile' + (done ? ' done' : ''), style: `--c:${set.color};animation-delay:${Math.min(k * 28, 500)}ms`, onclick: () => openSet(set.id) },
-        h('div', { class: 'set-badge' }, h('img', { src: set.badge, alt: '', loading: 'lazy', draggable: false }), can && h('div', { class: 'set-gift', title: 'Your other accounts have extras for this set', text: '🎁' })),
+        h('div', { class: 'set-badge' }, h('img', { src: set.badge, alt: '', loading: 'lazy', draggable: false }), can && !ins && h('div', { class: 'set-gift', title: 'Your other accounts have extras for this set', text: '🎁' }),
+          ins + outs > 0 && h('div', { class: 'set-plans' },
+            ins > 0 && h('span', { class: 'in', title: `${ins} missing sticker${ins > 1 ? 's' : ''} planned to come in`, text: `📥${ins}` }),
+            outs > 0 && h('span', { class: 'out', title: `${outs} extra${outs > 1 ? 's' : ''} planned to send`, text: `📤${outs}` }))),
         h('div', { class: 'set-name', text: set.name }),
         done ? h('div', { class: 'set-check' }, h('span', { text: '✓' }))
           : h('div', { class: 'set-bar' }, h('i', { style: `width:${n / 9 * 100}%` }), h('span', { text: `${n}/9` })));
@@ -264,14 +286,16 @@ export function openAlbum({ profileId = null, tab = null } = {}) {
     const miss = STICKERS.filter(s => !(counts[s.i] > 0));
     if (!miss.length) return h('div', { class: 'alb-empty' }, h('div', { class: 'big', text: '🏆' }), h('b', { text: 'Nothing missing!' }), h('p', { text: 'Every sticker is in this album.' }));
     const fromMine = miss.filter(s => tradeable(s) && donors(s.i, pid).length).length;
+    const coming = miss.filter(s => tradesFor(s.i, pid, 'in').length).length;
     return [
-      h('div', { class: 'alb-note' }, h('b', { text: `${miss.length} missing` }), fromMine ? ` · ${fromMine} can come from your other accounts 🎁` : ''),
+      h('div', { class: 'alb-note' }, h('b', { text: `${miss.length} missing` }), coming ? ` · 📥 ${coming} planned to come in` : '', fromMine ? ` · ${fromMine} can come from your other accounts 🎁` : ''),
       ...SETS.map(set => {
         const list = set.stickers.filter(s => !(counts[s.i] > 0));
         if (!list.length) return null;
         return h('div', { class: 'alb-sec', style: `--c:${set.color}` },
           h('div', { class: 'alb-sec-h' }, h('img', { src: set.badge, alt: '' }), h('b', { text: set.name }), h('span', { text: `${9 - list.length}/9` })),
-          h('div', { class: 'mini-grid' }, list.map(s => stickerCard(s, 0, { mini: true, onclick: () => editing() ? setCount(pid, s.i, 1) : openSticker(s.i, pid), badge: tradeable(s) ? faces(donors(s.i, pid), 'give') : null }))));
+          h('div', { class: 'mini-grid' }, list.map(s => stickerCard(s, 0, { mini: true, onclick: () => editing() ? setCount(pid, s.i, 1) : openSticker(s.i, pid),
+            badge: planMark(s.i, pid, 'in') || (tradeable(s) ? faces(donors(s.i, pid), 'give') : null) }))));
       }),
     ];
   }
@@ -285,7 +309,8 @@ export function openAlbum({ profileId = null, tab = null } = {}) {
     return [
       h('div', { class: 'alb-note' }, h('b', { text: `${st.dupes} spare copies · ${st.dupeStars}★` }), help ? ` · ${help} help your other accounts` : ''),
       h('div', { class: 'mini-grid' }, ext.sort((a, b) => b.stars - a.stars || a.i - b.i).map(s => editing() ? editCard(s, counts[s.i], pid, { mini: true })
-        : stickerCard(s, counts[s.i], { mini: true, onclick: () => openSticker(s.i, pid), badge: tradeable(s) ? faces(needers(s.i, pid), 'need') : null }))),
+        : stickerCard(s, counts[s.i], { mini: true, onclick: () => openSticker(s.i, pid),
+          badge: [planMark(s.i, pid, 'out'), tradeable(s) ? faces(needers(s.i, pid).filter(p => !tradesFor(s.i, pid, 'out').some(t => t.to_profile === p.id)), 'need') : null] }))),
     ];
   }
 
@@ -429,7 +454,8 @@ export function openAlbum({ profileId = null, tab = null } = {}) {
                 h('div', { class: 'loot-i' }, h('span', { class: 'ic', text: '💵' }), h('b', { text: set.cash || '+ cash' }))))),
         h('div', { class: 'sp-grid' + (editing() ? ' editing' : '') }, set.stickers.map((s, k) => editing() ? editCard(s, counts[s.i] || 0, pid)
           : stickerCard(s, counts[s.i], { delay: 60 + k * 45, onclick: () => openSticker(s.i, pid),
-            badge: !(counts[s.i] > 0) && tradeable(s) ? faces(donors(s.i, pid), 'give') : null }))),
+            badge: !(counts[s.i] > 0) ? planMark(s.i, pid, 'in') || (tradeable(s) ? faces(donors(s.i, pid), 'give') : null)
+              : counts[s.i] > 1 ? planMark(s.i, pid, 'out') : null }))),
         editing() && h('div', { class: 'sp-edit' },
           h('button', { type: 'button', text: '✓ All collected', onclick: () => set.stickers.forEach(s => { if (!(counts[s.i] > 0)) setCount(pid, s.i, 1, { quiet: s !== set.stickers.at(-1) }); }) }),
           h('button', { type: 'button', text: '0 All missing', onclick: async () => { if (await confirmBox('Mark the whole set missing?', `All 9 ${set.name} stickers (and their extras) go back to 0 for ${acctName(acct(pid))}.`, 'Set to 0', true)) set.stickers.forEach(s => setCount(pid, s.i, 0, { quiet: true })); } }),
@@ -508,6 +534,8 @@ function openSticker(i, pid) {
   draw();
 }
 
+// "Set 5 · Wheels & Wings · #3": where a sticker lives in the album
+const setLabel = s => `Set ${s.set} · ${SETS[s.set - 1].name} · #${s.pos}`;
 // ── a planned / sent / finished trade ──
 function tradeRow(t, pid) {
   const s = STICKERS[t.sticker];
@@ -519,6 +547,7 @@ function tradeRow(t, pid) {
     h('img', { class: 'tr-art', src: s.art, alt: '' }),
     h('div', { class: 'grow' },
       h('div', { class: 'title', text: s.name + (s.gold ? ' ★' : '') }),
+      h('div', { class: 'tr-set', style: `--c:${SETS[s.set - 1].color}`, text: setLabel(s) }),
       h('div', { class: 'sub' }, h('b', { text: acctName(from) }), ' → ', h('b', { text: acctName(to) }), ` · ${status}`)),
     t.status === 'planned' && h('button', { class: 'mini-btn blue', text: incoming ? 'Got it' : 'Sent', title: incoming ? 'Mark received' : 'Mark sent', onclick: () => incoming ? finishTrade(t) : markSent(t) }),
     t.status === 'sent' && h('button', { class: 'mini-btn green', text: 'Received', onclick: () => finishTrade(t) }),
@@ -633,7 +662,8 @@ export function openPlanner(pid, preset = {}) {
           senders.map(g => h('div', { class: 'pl-sender' },
             h('div', { class: 'pl-sender-h' }, X.avatarEl(acct(g.from), 22), h('b', { text: acctName(acct(g.from)) }), h('span', { text: `sends ${g.list.length}` })),
             h('div', { class: 'pl-thumbs' }, g.list.map(t => h('div', { class: 'pl-th' + (STICKERS[t.sticker].gold ? ' gold' : '') },
-              h('img', { src: STICKERS[t.sticker].art, alt: STICKERS[t.sticker].name, title: STICKERS[t.sticker].name }),
+              h('img', { src: STICKERS[t.sticker].art, alt: STICKERS[t.sticker].name, title: `${STICKERS[t.sticker].name} · ${setLabel(STICKERS[t.sticker])}` }),
+              h('small', { class: 'pl-set', style: `--c:${SETS[STICKERS[t.sticker].set - 1].color}`, text: `Set ${STICKERS[t.sticker].set} · ${SETS[STICKERS[t.sticker].set - 1].name}` }),
               h('small', { text: '→ ' + acctName(acct(t.to_profile)) })))))));
       }),
     ];
