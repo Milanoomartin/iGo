@@ -108,35 +108,67 @@ function playReady() {
 // ── Open App: iPhone can't open an app by bundle ID from a web page, so iGo runs a Shortcut named after the app ──
 const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const shortcutName = a => (prefs.openTemplate || 'Open {name}').replace(/\{name\}/g, a.name);
+// If the Shortcut doesn't exist yet, Shortcuts sends you back to iGo (x-error) and iGo shows how to make it.
+const backUrl = a => `${location.origin}${location.pathname}#open-setup=${encodeURIComponent(a.id)}`;
 const openUrlFor = a => (a.open_url && /^[a-z][a-z0-9+.-]*:/i.test(a.open_url) && !/^(javascript|data|vbscript):/i.test(a.open_url) ? a.open_url
-  : `shortcuts://run-shortcut?name=${encodeURIComponent(shortcutName(a))}&input=text&text=${encodeURIComponent(a.name)}`);
+  : `shortcuts://x-callback-url/run-shortcut?name=${encodeURIComponent(shortcutName(a))}&input=text&text=${encodeURIComponent(a.name)}&x-error=${encodeURIComponent(backUrl(a))}`);
+const shortcutReady = a => !!(prefs.openReady || {})[a.id] || (prefs.openSetupSeen && !prefs.openReady); // openSetupSeen = before 1.8
+function markShortcutReady(a, v = true) { prefs.openReady = { ...(prefs.openReady || {}), [a.id]: v }; if (!v) delete prefs.openReady[a.id]; savePrefs(); }
+// what gets copied: the Shortcut's exact name (paste it as the name), or a full prompt for Siri / ChatGPT
+const shortcutPrompt = a => `Create a shortcut in the Shortcuts app named "${shortcutName(a)}" with exactly one action: Open App → ${a.name} (the copy named "${a.name}" on my home screen). Turn off "Show When Run".`;
 function openApp(a) {
-  if (!prefs.openSetupSeen && !a.open_url) { openAppGuide(a); return; }
+  if (!a.open_url && !shortcutReady(a)) { openAppGuide(a); return; }
   if (!isIOS() && !a.open_url) {
     alertBox({ title: 'Open App works on iPhone', message: `On your iPhone, Open runs the Shortcut “${shortcutName(a)}”, which opens ${a.name}. This browser isn't an iPhone, so there's nothing to open here.` });
     return;
   }
   location.href = openUrlFor(a);
 }
-function openAppGuide(a) {
+function openAppGuide(a, { missing = false } = {}) {
+  const name = shortcutName(a);
   const step = (n, title, sub) => h('div', { class: 'row' }, h('div', { class: 'row-icon', style: 'background:var(--blue)', text: String(n) }),
     h('div', { class: 'grow' }, h('div', { class: 'title', text: title }), sub && h('div', { class: 'sub', text: sub })));
+  const copied = h('div', { class: 'copied-note' });
+  const copyThen = async (text, what, go) => {
+    await copyText(text);
+    copied.textContent = `✓ Copied ${what}`;
+    copied.classList.add('show');
+    if (go) setTimeout(() => { location.href = 'shortcuts://create-shortcut'; }, 350);
+  };
   const s = openSheet({
     title: 'Set up Open App', full: true,
     right: h('button', { class: 'link-btn', text: 'Close', onclick: () => s.close() }),
     body: h('div', {},
       h('div', { class: 'detail-head' }, h('img', { class: 'guide-icon', src: iconSrc(a.icon), alt: '' }), h('h2', { text: `Open ${a.name}` }),
+        missing && h('div', { class: 'guide-missing', text: `Shortcuts couldn't find “${name}” yet. Make it once (about 20 seconds) and Open works from then on.` }),
         h('div', { class: 'sub', style: 'color:var(--label-2);font-size:14px;margin:4px 16px 0', text: 'Your copies share one game, so iOS can only tell them apart by their home-screen name. A tiny Shortcut per app does the opening.' })),
+      h('div', { class: 'shortcut-name' }, h('span', { text: 'Shortcut name' }), h('b', { text: name })),
+      h('button', { class: 'btn green', text: '⧉ Copy name & open Shortcuts', onclick: () => copyThen(name, `“${name}”: paste it as the shortcut's name`, true) }),
+      copied,
       h('div', { class: 'group', style: 'margin-top:16px' },
-        step(1, 'Open the Shortcuts app → ＋', 'Or tap the button below'),
-        step(2, 'Add action → “Open App”', `Tap “App” and pick ${a.name} (the copy with that name on your home screen)`),
-        step(3, `Name the shortcut “${shortcutName(a)}”`, 'Exactly like that: iGo calls it by name'),
-        step(4, 'Done. Tap Open App in iGo', 'Shortcuts runs and the right copy opens')),
-      h('div', { class: 'group-foot', text: `Shortcut names follow the pattern in Settings → Open App (now “${prefs.openTemplate || 'Open {name}'}”). Prefer one shortcut for everything? Set the pattern to “iGo Open” and build it with “If Shortcut Input is ${a.name} → Open App ${a.name}” blocks.` }),
-      h('a', { class: 'btn gray', href: 'shortcuts://create-shortcut', text: 'Open Shortcuts' }),
-      h('button', { class: 'btn', style: 'margin-top:10px', text: `I've made it: open ${a.name}`, onclick: () => { prefs.openSetupSeen = true; savePrefs(); s.close(); openApp(a); } })),
+        step(1, 'In Shortcuts, tap ＋ (new shortcut)', 'The button above copies the name and opens Shortcuts'),
+        step(2, 'Add Action → search “Open App”', `Tap “App” and pick ${a.name} (the copy with that name on your home screen)`),
+        step(3, 'Tap the name at the top → Rename → Paste', `It must read exactly “${name}”`),
+        step(4, 'Tap Done, come back and tap Open', 'Shortcuts runs and the right copy opens')),
+      h('div', { class: 'group', style: 'margin-top:12px' },
+        h('div', { class: 'row tap', onclick: () => copyThen(shortcutPrompt(a), 'the full prompt (for Siri, ChatGPT or notes)', false) },
+          h('div', { class: 'row-icon', style: 'background:var(--purple)', text: '✦' }),
+          h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Copy full prompt' }), h('div', { class: 'sub', text: shortcutPrompt(a) })))),
+      h('div', { class: 'group-foot', text: `Names follow the pattern in Settings → Open App (now “${prefs.openTemplate || 'Open {name}'}”). Settings → Open App can also copy every app's shortcut name at once.` }),
+      h('button', { class: 'btn', style: 'margin-top:10px', text: `I've made it: open ${a.name}`, onclick: () => { markShortcutReady(a); s.close(); openApp(a); } })),
   });
 }
+// back from Shortcuts with "shortcut not found": show the setup with the name ready to copy
+function checkOpenSetupHash() {
+  const m = /#open-setup=([^&]+)/.exec(location.hash);
+  if (!m) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  const a = appById(decodeURIComponent(m[1]));
+  if (!a) return;
+  markShortcutReady(a, false);
+  openAppGuide(a, { missing: true });
+}
+window.addEventListener('hashchange', checkOpenSetupHash);
 
 async function promptBox(title, message, { value = '', placeholder = '', ok = 'OK', max = 40 } = {}) {
   const input = h('input', { value, placeholder, maxlength: max, autocomplete: 'off', spellcheck: false });
@@ -246,7 +278,8 @@ async function boot() {
 
 // ── Updates ─────────────────────────────────────────────────────
 const APP_FILES = ['./', 'index.html', 'manifest.webmanifest', 'css/igo.css',
-  'js/app.js', 'js/backend.js', 'js/gen.js', 'js/ui.js', 'js/config.js', 'js/version.js', 'js/importer.js'];
+  'js/app.js', 'js/backend.js', 'js/gen.js', 'js/ui.js', 'js/config.js', 'js/version.js', 'js/importer.js',
+  'js/album.js', 'js/album-data.js', 'js/rewards.js', 'js/trading.js'];
 let updateOffered = '';
 async function checkForUpdate() {
   try {
@@ -413,13 +446,16 @@ async function refresh() {
       const missing = e => { if (/album_counts|sticker_trades|profile_rewards|does not exist|schema cache/i.test(e.message || '')) S.playOk = false; return null; };
       const [albums, trades, rewards] = await Promise.all([S.be.listAlbums().catch(missing), S.be.listTrades().catch(missing), S.be.listRewards().catch(missing)]);
       if (albums && trades && rewards) S.playOk = true;
-      S.albums = mergePending(albums || []); S.trades = trades || []; S.rewards = rewards || [];
+      S.albums = mergePending(albums || []); S.trades = trades || [];
+      // the daily wheel is never more than a day away: a longer timer was misread (companion 1.7.0 took the season timer), so show it as ready
+      S.rewards = (rewards || []).map(r => r.wheel_at && new Date(r.wheel_at) - Date.now() > 26 * 36e5 ? { ...r, wheel_at: null } : r);
     }
   } catch (e) {
     notify('Sync problem: ' + e.message, { type: 'error' });
     return;
   }
   if (S.space !== 'personal' && !S.groups.some(g => g.id === S.space)) { S.space = prefs.space = 'personal'; savePrefs(); }
+  if (location.hash.includes('open-setup=')) setTimeout(checkOpenSetupHash, 0);
   S.apps = S.allApps.filter(a => inSpace(a));
   const m = new Map();
   for (const j of S.jobs) {
@@ -2341,8 +2377,18 @@ function openSettings() {
     h('div', { class: 'group-foot', text: `Numbered apps look like ${prefs.nameBase}5 / ${prefs.bundlePrefix}${prefs.bundleBase}5. Random bundle IDs look like ${prefs.bundleBase}k3x9. Keep the bundle base the lowercase of the name base so they match.` }),
 
     h('div', { class: 'group-title', text: 'Open App' }),
-    h('div', { class: 'group' }, prefField('Shortcut name', 'openTemplate', false)),
-    h('div', { class: 'group-foot', text: '{name} becomes the app\'s name: “Open {name}” runs the Shortcut “Open MonopolyGo2” for MonopolyGo2. Hold an app → Open App, or tap Open in its page.' }),
+    h('div', { class: 'group' }, prefField('Shortcut name', 'openTemplate', false),
+      h('div', { class: 'row tap', onclick: async () => {
+        const names = S.apps.filter(a => !a.open_url).map(shortcutName);
+        if (!names.length) { alertBox({ title: 'No apps yet', message: 'Add apps first.' }); return; }
+        await copyText(names.join('\n'));
+        notify(`Copied ${names.length} shortcut name${names.length > 1 ? 's' : ''}, one per line`, { type: 'ok' });
+      } }, h('div', { class: 'row-icon', style: 'background:var(--blue)', text: '⧉' }),
+        h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Copy every shortcut name' }), h('div', { class: 'sub', text: 'One per line, to paste into Notes while you make them' }))),
+      h('div', { class: 'row tap', onclick: () => { prefs.openReady = {}; delete prefs.openSetupSeen; savePrefs(); notify('Open App will show the setup again for each app', { type: 'ok' }); } },
+        h('div', { class: 'row-icon', style: 'background:#8e8e93', text: '↺' }),
+        h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Show the setup again' }), h('div', { class: 'sub', text: 'Each app asks to make its shortcut the next time you tap Open' })))),
+    h('div', { class: 'group-foot', text: '{name} becomes the app\'s name: “Open {name}” runs the Shortcut “Open MonopolyGo2” for MonopolyGo2. If a shortcut is missing, Shortcuts sends you back here with its name ready to copy.' }),
 
     h('div', { class: 'group-title', text: 'Game' }),
     h('div', { class: 'group' },

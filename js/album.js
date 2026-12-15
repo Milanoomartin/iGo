@@ -1,10 +1,14 @@
 // iGo · Sticker Album: the Doomsday Go! album for every saved game account, laid out like the game
 // (round set badges → a set page of 9 cards), plus Missing / Extras lists and a trade planner between accounts.
-import { h, setKids, openSheet, alertBox, confirmBox, notify, confetti, seg, toggle, relTime, copyText } from './ui.js';
+import { h, setKids, openSheet, alertBox, confirmBox, notify, confetti, seg, toggle, relTime, copyText, stepper } from './ui.js';
 import { ALBUM, SETS, STICKERS, TOTAL, emptyCounts, fixCounts, albumStats, setHave } from './album-data.js';
+import {
+  initTrading, today, dayLabel, nextReset, resetText, resetLabel, overLimitDays, reflow, usage, sendLimit, RECEIVE_CAP, openTrades, tradeDay, isOverdue,
+  blitzes, saveBlitzes, blitzNow, blitzNext, blitzLabel, tradeableEver, sendableOn, scheduleRows, smartPlan, STRATEGIES, FOCUS, SPANS,
+} from './trading.js';
 
 let X = null; // { S, prefs, savePrefs, appById, avatarEl, needsSchema, openProfileEditor, iconSrc, playReady }
-export function initAlbum(ctx) { X = ctx; }
+export function initAlbum(ctx) { X = ctx; initTrading(ctx); }
 
 // ── accounts & counts ──────────────────────────────────────────
 const appOf = p => X.appById(p.app_id);
@@ -18,8 +22,26 @@ const albumRow = pid => X.S.albums.find(a => a.profile_id === pid && a.album_id 
 export const countsOf = pid => { const r = albumRow(pid); return r ? fixCounts(r.counts) : null; };
 const withAlbum = () => accounts().filter(p => albumRow(p.id));
 const acct = pid => X.S.profiles.find(p => p.id === pid) || null;
-const goldOk = () => !!X.prefs.goldBlitz;
-const tradeable = s => !s.gold || goldOk();
+// gold stickers trade only in a Golden Blitz (now or scheduled) that features them
+const tradeable = s => tradeableEver(s);
+const editing = () => !!X.prefs.albumEdit;
+const schemaHint = e => /plan_date|sent_at|schema cache|column/i.test(e.message || '') ? 'Your iGo database needs the 1.8 update: run the new supabase/schema.sql in Supabase, then try again.' : e.message;
+// new trades get plan days that keep every account within its daily limits
+async function planTrades(rows, { quiet = false } = {}) {
+  const { rows: placed, skipped } = scheduleRows(rows);
+  if (!placed.length) {
+    alertBox({ title: 'No room to plan this', message: `Every day in the next 2 months is full for these accounts (${sendLimit()} sends and ${RECEIVE_CAP} receives a day), or a gold sticker has no Golden Blitz scheduled for it.` });
+    return 0;
+  }
+  try { await X.S.be.createTrades(placed); await X.refresh(); }
+  catch (e) { alertBox({ title: 'Could not plan trades', message: schemaHint(e) }); return 0; }
+  if (!quiet) {
+    const days = [...new Set(placed.map(r => r.plan_date))];
+    notify(`Planned ${placed.length} trade${placed.length > 1 ? 's' : ''} for ${days.map(d => dayLabel(d)).slice(0, 3).join(', ')}${days.length > 3 ? '…' : ''}${skipped.length ? ` · ${skipped.length} didn't fit` : ''}`,
+      { app: ALBUM.name, icon: ALBUM.icon, type: 'ok', ms: 4500 });
+  }
+  return placed.length;
+}
 
 // the account the album shows (remembered), else the first one with an album
 function curPid() {
@@ -91,6 +113,16 @@ export function stickerCard(s, count, { onclick, delay = null, mini = false, bad
   badge);
 }
 
+// edit mode: tap the card = +1, with a − n + bar under it (0 = missing, 1 = have, 2+ = extras)
+function editCard(s, n, pid, { mini = false } = {}) {
+  return h('div', { class: 'stk-ed' + (mini ? ' mini' : '') },
+    stickerCard(s, n, { mini, onclick: () => setCount(pid, s.i, n + 1) }),
+    h('div', { class: 'ed-bar' + (n ? ' have' : '') + (n > 1 ? ' extra' : '') },
+      h('button', { type: 'button', text: '−', 'aria-label': 'One less', disabled: !n, onclick: () => setCount(pid, s.i, n - 1) }),
+      h('b', { text: n ? (n > 1 ? `+${n - 1}` : '✓') : '0' }),
+      h('button', { type: 'button', text: '+', 'aria-label': 'One more', onclick: () => setCount(pid, s.i, n + 1) })));
+}
+
 // small round faces of the accounts that can give / need a sticker
 function faces(list, cls) {
   if (!list.length) return null;
@@ -108,6 +140,7 @@ export function openAlbum({ profileId = null, tab = null } = {}) {
   const scroll = h('div', { class: 'alb-scroll' });
   const top = h('div', { class: 'alb-top' });
   const close = () => { layer.classList.add('out'); live.delete(draw); X.S.live.delete(draw); setTimeout(() => layer.remove(), 300); };
+  let quietNext = false; // card flip-in plays when a page opens, not on every count change
 
   function draw() {
     const pid = curPid();
@@ -118,6 +151,8 @@ export function openAlbum({ profileId = null, tab = null } = {}) {
       h('button', { class: 'alb-who', onclick: pickAccount },
         p ? X.avatarEl(p, 26) : h('span', { text: '👤' }),
         h('b', { text: p ? acctName(p) : 'Pick an account' }), h('span', { class: 'caret', text: '▾' })),
+      counts && h('button', { class: 'alb-more alb-edit' + (editing() ? ' on' : ''), text: editing() ? 'Done' : '✎', title: editing() ? 'Stop editing' : 'Edit counts by hand',
+        onclick: () => { X.prefs.albumEdit = !editing(); X.savePrefs(); redrawAll(); } }),
       h('button', { class: 'alb-more', text: '⋯', title: 'More', onclick: () => moreMenu(pid) }));
     if (!p) {
       setKids(scroll, hero(null), h('div', { class: 'alb-empty' },
@@ -128,19 +163,29 @@ export function openAlbum({ profileId = null, tab = null } = {}) {
     if (!counts) {
       setKids(scroll, hero(null), h('div', { class: 'alb-empty' },
         h('img', { src: ALBUM.icon, alt: '', class: 'float' }), h('b', { text: `No album for ${acctName(p)} yet` }),
-        h('p', { text: 'Pull it from the official MONOPOLY GO! site with iGo Companion, or start an empty one and tap stickers to fill it in.' }),
+        h('p', { text: 'Pull it from the official MONOPOLY GO! site with iGo Companion, or fill it in by hand: start empty and tap what you have, or start full and take away what you are missing.' }),
         h('a', { class: 'btn green', href: 'https://www.monopolygo.com/sticker-album', target: '_blank', rel: 'noopener', text: 'Pull from monopolygo.com' }),
-        h('button', { class: 'btn gray', text: 'Start an empty album', onclick: () => X.S.be.saveAlbum(pid, ALBUM.id, emptyCounts(), { source: 'manual' }).then(() => X.refresh()) })));
+        h('button', { class: 'btn gray', text: '✎ Start empty (all missing)', onclick: () => startManual(pid, emptyCounts()) }),
+        h('button', { class: 'btn gray', style: 'margin-top:8px', text: '✎ Start full (all collected)', onclick: () => startManual(pid, emptyCounts().map(() => 1)) })));
       return;
     }
     const tabNow = X.prefs.albumTab || 'sets';
     const body = tabNow === 'missing' ? missingTab(pid, counts) : tabNow === 'extras' ? extrasTab(pid, counts) : tabNow === 'trade' ? tradeTab(pid, counts) : setsTab(pid, counts);
     const keep = scroll.scrollTop;
+    scroll.classList.toggle('quiet', quietNext); quietNext = true;
     setKids(scroll, hero(counts, albumRow(pid)),
+      editing() && h('div', { class: 'edit-banner' },
+        h('b', { text: '✎ Editing ' + acctName(p) }),
+        h('span', { text: tabNow === 'missing' ? 'Tap a sticker you got to mark it collected.' : 'Tap a card for +1 · − takes one away · 0 = missing, ✓ = have, +N = extras. Saves by itself.' })),
       h('div', { class: 'alb-tabs' }, seg([{ label: 'Sets', value: 'sets' }, { label: 'Missing', value: 'missing' }, { label: 'Extras', value: 'extras' }, { label: 'Trade', value: 'trade' }],
-        tabNow, v => { X.prefs.albumTab = v; X.savePrefs(); draw(); scroll.scrollTop = 0; })),
+        tabNow, v => { X.prefs.albumTab = v; X.savePrefs(); quietNext = false; draw(); scroll.scrollTop = 0; })),
       body);
     scroll.scrollTop = keep;
+  }
+
+  async function startManual(pid, counts) {
+    try { await X.S.be.saveAlbum(pid, ALBUM.id, counts, { source: 'manual' }); X.prefs.albumEdit = true; X.prefs.albumTab = 'sets'; X.savePrefs(); quietNext = false; await X.refresh(); }
+    catch (e) { alertBox({ title: 'Could not start the album', message: e.message }); }
   }
 
   function hero(counts, row) {
@@ -165,7 +210,7 @@ export function openAlbum({ profileId = null, tab = null } = {}) {
     const all = accounts();
     const list = h('div', { class: 'group' }, all.map(p => {
       const c = countsOf(p.id), a = appOf(p);
-      return h('div', { class: 'row tap' + (p.id === curPid() ? ' on' : ''), onclick: () => { setCur(p.id); s.close(); draw(); } },
+      return h('div', { class: 'row tap' + (p.id === curPid() ? ' on' : ''), onclick: () => { setCur(p.id); s.close(); quietNext = false; draw(); } },
         X.avatarEl(p, 38),
         h('div', { class: 'grow' }, h('div', { class: 'title', text: acctName(p) }),
           h('div', { class: 'sub', text: `${a?.name || ''}${p.player_name ? ' · ' + p.player_name : ''}${c ? ` · ${albumStats(c).have}/${TOTAL}` : ' · no album yet'}` })),
@@ -186,10 +231,13 @@ export function openAlbum({ profileId = null, tab = null } = {}) {
           h('div', { class: 'row tap', onclick: async () => { s.close(); await copyText(tradePost(pid)); notify('Trade list copied', { app: ALBUM.name, icon: ALBUM.icon, type: 'ok' }); } },
             h('div', { class: 'row-icon', style: 'background:var(--blue)', text: '⧉' }),
             h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Copy my trade post' }), h('div', { class: 'sub', text: 'Needs and extras as text, ready for a trading group' }))),
-          h('div', { class: 'row' },
+          h('div', { class: 'row tap', onclick: () => { s.close(); openPlanner(pid); } },
+            h('div', { class: 'row-icon', style: 'background:var(--purple)', text: '✨' }),
+            h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Smart planner' }), h('div', { class: 'sub', text: 'Plan trades between your accounts for the next days, within the daily limits' }))),
+          h('div', { class: 'row tap', onclick: () => { s.close(); openBlitz(); } },
             h('div', { class: 'row-icon', style: 'background:#c8a03c', text: '★' }),
-            h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Golden Blitz' }), h('div', { class: 'sub', text: 'Gold stickers can only be traded during a Golden Blitz event' })),
-            toggle(goldOk(), v => { X.prefs.goldBlitz = v; X.savePrefs(); draw(); }))),
+            h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Golden Blitz' }),
+              h('div', { class: 'sub', text: blitzNow() ? 'On now · ' + blitzLabel(blitzNow()) : blitzNext() ? 'Next: ' + blitzLabel(blitzNext()) : 'Schedule a blitz and its 2 gold stickers' })))),
         p && h('div', { class: 'group', style: 'margin-top:14px' },
           h('div', { class: 'row tap', onclick: async () => {
             if (!await confirmBox('Clear this album?', `Every sticker count for ${acctName(p)} is set back to 0. Pull it again from monopolygo.com any time.`, 'Clear', true)) return;
@@ -223,7 +271,7 @@ export function openAlbum({ profileId = null, tab = null } = {}) {
         if (!list.length) return null;
         return h('div', { class: 'alb-sec', style: `--c:${set.color}` },
           h('div', { class: 'alb-sec-h' }, h('img', { src: set.badge, alt: '' }), h('b', { text: set.name }), h('span', { text: `${9 - list.length}/9` })),
-          h('div', { class: 'mini-grid' }, list.map(s => stickerCard(s, 0, { mini: true, onclick: () => openSticker(s.i, pid), badge: tradeable(s) ? faces(donors(s.i, pid), 'give') : null }))));
+          h('div', { class: 'mini-grid' }, list.map(s => stickerCard(s, 0, { mini: true, onclick: () => editing() ? setCount(pid, s.i, 1) : openSticker(s.i, pid), badge: tradeable(s) ? faces(donors(s.i, pid), 'give') : null }))));
       }),
     ];
   }
@@ -236,8 +284,8 @@ export function openAlbum({ profileId = null, tab = null } = {}) {
     const help = ext.filter(s => tradeable(s) && needers(s.i, pid).length).length;
     return [
       h('div', { class: 'alb-note' }, h('b', { text: `${st.dupes} spare copies · ${st.dupeStars}★` }), help ? ` · ${help} help your other accounts` : ''),
-      h('div', { class: 'mini-grid' }, ext.sort((a, b) => b.stars - a.stars || counts[b.i] - counts[a.i]).map(s =>
-        stickerCard(s, counts[s.i], { mini: true, onclick: () => openSticker(s.i, pid), badge: tradeable(s) ? faces(needers(s.i, pid), 'need') : null }))),
+      h('div', { class: 'mini-grid' }, ext.sort((a, b) => b.stars - a.stars || a.i - b.i).map(s => editing() ? editCard(s, counts[s.i], pid, { mini: true })
+        : stickerCard(s, counts[s.i], { mini: true, onclick: () => openSticker(s.i, pid), badge: tradeable(s) ? faces(needers(s.i, pid), 'need') : null }))),
     ];
   }
 
@@ -245,10 +293,68 @@ export function openAlbum({ profileId = null, tab = null } = {}) {
   function tradeTab(pid, counts) {
     const others = withAlbum().filter(p => p.id !== pid);
     const tradesHere = X.S.trades.filter(t => t.album_id === ALBUM.id && (t.from_profile === pid || t.to_profile === pid));
-    const open = tradesHere.filter(t => t.status === 'planned' || t.status === 'sent');
+    const allOpen = openTrades();
+    const scopeAll = X.prefs.tradeScope === 'all';
+    const open = scopeAll ? allOpen : tradesHere.filter(t => t.status === 'planned' || t.status === 'sent');
     const done = tradesHere.filter(t => t.status === 'done');
     const out = [];
-    if (open.length) out.push(h('div', { class: 'group-title' }, h('span', { text: `Open trades (${open.length})` })), h('div', { class: 'group trade-list' }, open.map(t => tradeRow(t, pid))));
+    // today: the daily limits per account and when they reset
+    const k = today(), u = usage(k);
+    const mine = withAlbum();
+    out.push(h('div', { class: 'td-card' },
+      h('div', { class: 'td-head' },
+        h('div', { class: 'grow' }, h('div', { class: 'td-kick', text: 'Today’s trading' }),
+          h('div', { class: 'td-reset' }, 'Resets in ', h('b', { 'data-due': String(nextReset()) }, h('span', { class: 'v' })), ` · ${resetLabel()}`)),
+        h('button', { class: 'mini-btn', text: `${sendLimit()} sends/day`, title: 'Daily sends per account', onclick: setLimit })),
+      h('div', { class: 'td-accts' }, mine.map(q => {
+        const s = u.sends(q.id), r = u.receives(q.id);
+        return h('div', { class: 'td-acct' + (q.id === pid ? ' me' : '') }, X.avatarEl(q, 26),
+          h('div', { class: 'grow' }, h('div', { class: 'td-name', text: acctName(q) }),
+            h('div', { class: 'td-meters' },
+              meter('📤', s, sendLimit(), `${u.of(q.id).sent} sent, ${u.of(q.id).planned} planned of ${sendLimit()} sends today`),
+              meter('📥', r, RECEIVE_CAP, `${u.of(q.id).got} received, ${u.of(q.id).incoming} planned of ${RECEIVE_CAP} receives today`))));
+      })),
+      (() => {
+        const over = overLimitDays(), missed = allOpen.filter(isOverdue).length;
+        if (!over.length && !missed) return null;
+        return h('div', { class: 'td-warn' },
+          h('span', { text: over.length ? `⚠ Too many trades planned for ${over.map(d => dayLabel(d)).join(', ')}: more than ${sendLimit()} sends or ${RECEIVE_CAP} receives for an account.` : `⚠ ${missed} planned trade${missed > 1 ? 's were' : ' was'} not sent on ${missed > 1 ? 'their' : 'its'} day.` }),
+          h('button', { class: 'mini-btn', text: 'Spread over days', onclick: async e => {
+            e.target.disabled = true;
+            const moves = reflow();
+            try { for (const m of moves) await X.S.be.updateTrade(m.id, { plan_date: m.plan_date }); await X.refresh(); }
+            catch (err) { alertBox({ title: 'Could not move the trades', message: schemaHint(err) }); return; }
+            const days = new Set(moves.map(m => m.plan_date));
+            notify(moves.length ? `Moved ${moves.length} trade${moves.length > 1 ? 's' : ''} across ${days.size} day${days.size > 1 ? 's' : ''}` : 'Every planned trade already fits', { app: ALBUM.name, icon: ALBUM.icon, type: 'ok' });
+          } }));
+      })()));
+    // Smart planner + Golden Blitz
+    const bz = blitzNow() || blitzNext();
+    out.push(h('div', { class: 'td-tools' },
+      h('button', { class: 'td-tool plan', onclick: () => openPlanner(pid) }, h('span', { class: 'ic', text: '✨' }), h('b', { text: 'Smart planner' }), h('small', { text: 'Plan days ahead' })),
+      h('button', { class: 'td-tool blitz' + (blitzNow() ? ' live' : ''), onclick: () => openBlitz() }, h('span', { class: 'ic', text: '★' }),
+        h('b', { text: blitzNow() ? 'Golden Blitz ON' : 'Golden Blitz' }),
+        h('small', { text: bz ? (blitzNow() ? 'until ' + new Date(bz.end).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : blitzLabel(bz)) : 'Schedule one' }))));
+    // open trades, by trading day
+    if (allOpen.length) {
+      out.push(h('div', { class: 'group-title' }, h('span', { text: `Open trades (${open.length})` }),
+        h('button', { class: 'link-btn', style: 'font-size:13px', text: scopeAll ? 'Only this account' : 'All accounts', onclick: () => { X.prefs.tradeScope = scopeAll ? 'mine' : 'all'; X.savePrefs(); draw(); } })));
+      const byDay = new Map();
+      for (const t of open.slice().sort((a, b) => tradeDay(a).localeCompare(tradeDay(b)) || (a.status === 'sent') - (b.status === 'sent') || acctOrder(a.from_profile) - acctOrder(b.from_profile))) {
+        const d = t.status === 'sent' ? 'sent' : isOverdue(t) ? 'overdue' : tradeDay(t);
+        if (!byDay.has(d)) byDay.set(d, []);
+        byDay.get(d).push(t);
+      }
+      const order = [...byDay.keys()].sort((a, b) => (a === 'overdue' ? -2 : a === 'sent' ? -1 : 0) - (b === 'overdue' ? -2 : b === 'sent' ? -1 : 0) || a.localeCompare(b));
+      for (const d of order) {
+        const list = byDay.get(d);
+        out.push(h('div', { class: 'day-h' + (d === k ? ' today' : '') },
+          h('b', { text: d === 'sent' ? 'Sent · waiting to arrive' : d === 'overdue' ? 'Missed: still to send' : dayLabel(d, { long: true }) }),
+          h('span', { text: `${list.length} trade${list.length > 1 ? 's' : ''}` })),
+        h('div', { class: 'group trade-list' }, list.map(t => tradeRow(t, scopeAll ? null : pid))));
+      }
+      if (!open.length) out.push(h('div', { class: 'alb-note', text: `No open trades for ${acctName(acct(pid))}. ${allOpen.length} for your other accounts.` }));
+    }
     if (!others.length) {
       out.push(h('div', { class: 'alb-empty' }, h('div', { class: 'big', text: '🤝' }), h('b', { text: 'Add another account to trade' }),
         h('p', { text: 'Trades are planned between your saved game accounts (and accounts in your shared groups). Pull a second account\'s album and matches show up here.' }),
@@ -287,14 +393,15 @@ export function openAlbum({ profileId = null, tab = null } = {}) {
     planBtn.addEventListener('click', async () => {
       const rows = [...pick].map(k => { const [i, from, to] = k.split('|'); return { album_id: ALBUM.id, sticker: +i, from_profile: from, to_profile: to }; });
       planBtn.disabled = true;
-      try { await X.S.be.createTrades(rows); await X.refresh(); notify(`Planned ${rows.length} trade${rows.length > 1 ? 's' : ''}`, { app: ALBUM.name, icon: ALBUM.icon, type: 'ok' }); }
-      catch (e) { alertBox({ title: 'Could not plan trades', message: e.message }); planBtn.disabled = false; }
+      if (!await planTrades(rows)) planBtn.disabled = false;
     });
     sync();
     out.push(
+      h('div', { class: 'group-title' }, h('span', { text: 'Pick trades yourself' })),
+      h('div', { class: 'alb-note', text: `Picked trades go on the first day with room: ${sendLimit()} sends per account and ${RECEIVE_CAP} received per account each day.` }),
       h('div', { class: 'lane-wrap' }, lane(`${acctName(partner.q)} can give you`, get, partner.q.id, pid, pc)),
       h('div', { class: 'lane-wrap' }, lane(`You can give ${acctName(partner.q)}`, give, pid, partner.q.id, counts)),
-      !goldOk() && h('div', { class: 'alb-note', text: '★ Gold stickers are left out: turn on Golden Blitz (⋯ menu) while the event is on.' }),
+      !blitzes().some(b => new Date(b.end) > Date.now()) && h('div', { class: 'alb-note', text: '★ Gold stickers are left out until you schedule a Golden Blitz (★ above) with the gold stickers it features.' }),
       h('div', { class: 'sticky-go' }, planBtn));
     if (done.length) out.push(h('div', { class: 'group-title' }, h('span', { text: `Finished (${done.length})` }),
       h('button', { class: 'link-btn', style: 'font-size:13px', text: 'Clear', onclick: async () => { await X.S.be.deleteTrades(done.map(t => t.id)); X.refresh(); } })),
@@ -320,15 +427,23 @@ export function openAlbum({ profileId = null, tab = null } = {}) {
             : h('div', { class: 'sp-prize' }, h('div', { class: 'sp-win', text: 'Complete set to win' }),
               h('div', { class: 'sp-box' }, h('div', { class: 'loot-i' }, h('span', { class: 'ic', text: '🎲' }), h('b', { text: String(set.dice) })),
                 h('div', { class: 'loot-i' }, h('span', { class: 'ic', text: '💵' }), h('b', { text: set.cash || '+ cash' }))))),
-        h('div', { class: 'sp-grid' }, set.stickers.map((s, k) => stickerCard(s, counts[s.i], { delay: 60 + k * 45, onclick: () => openSticker(s.i, pid),
-          badge: !(counts[s.i] > 0) && tradeable(s) ? faces(donors(s.i, pid), 'give') : null }))),
+        h('div', { class: 'sp-grid' + (editing() ? ' editing' : '') }, set.stickers.map((s, k) => editing() ? editCard(s, counts[s.i] || 0, pid)
+          : stickerCard(s, counts[s.i], { delay: 60 + k * 45, onclick: () => openSticker(s.i, pid),
+            badge: !(counts[s.i] > 0) && tradeable(s) ? faces(donors(s.i, pid), 'give') : null }))),
+        editing() && h('div', { class: 'sp-edit' },
+          h('button', { type: 'button', text: '✓ All collected', onclick: () => set.stickers.forEach(s => { if (!(counts[s.i] > 0)) setCount(pid, s.i, 1, { quiet: s !== set.stickers.at(-1) }); }) }),
+          h('button', { type: 'button', text: '0 All missing', onclick: async () => { if (await confirmBox('Mark the whole set missing?', `All 9 ${set.name} stickers (and their extras) go back to 0 for ${acctName(acct(pid))}.`, 'Set to 0', true)) set.stickers.forEach(s => setCount(pid, s.i, 0, { quiet: true })); } }),
+          h('button', { type: 'button', class: 'done', text: 'Done editing', onclick: () => { X.prefs.albumEdit = false; X.savePrefs(); redrawAll(); } })),
         h('div', { class: 'sp-foot', text: `Set ${set.id}/${SETS.length}` }));
+      page.classList.toggle('quiet', dir === null);
+      if (dir === null) return; // a count changed: no page animation
       page.classList.remove('in', 'in-l', 'in-r');
       void page.offsetWidth;
       page.classList.add(dir < 0 ? 'in-l' : dir > 0 ? 'in-r' : 'in');
     };
     const go = d => { const nx = cur + d; if (nx < 1 || nx > SETS.length) return; cur = nx; draw2(d); };
-    const shut = () => { sl.classList.add('out'); live.delete(draw2); setTimeout(() => sl.remove(), 260); };
+    const redraw2 = () => draw2(null);
+    const shut = () => { sl.classList.add('out'); live.delete(redraw2); setTimeout(() => sl.remove(), 260); };
     let sx = null;
     page.addEventListener('pointerdown', e => { sx = e.clientX; });
     page.addEventListener('pointerup', e => { if (sx == null) return; const dx = e.clientX - sx; sx = null; if (Math.abs(dx) > 60) go(dx < 0 ? 1 : -1); });
@@ -340,8 +455,8 @@ export function openAlbum({ profileId = null, tab = null } = {}) {
     sl.addEventListener('keydown', e => { if (e.key === 'ArrowLeft') go(-1); if (e.key === 'ArrowRight') go(1); if (e.key === 'Escape') shut(); });
     layer.append(sl);
     sl.tabIndex = -1; sl.focus();
-    live.add(draw2);
-    draw2();
+    live.add(redraw2);
+    draw2(0);
   }
 
   layer.append(top, scroll);
@@ -373,7 +488,7 @@ function openSticker(i, pid) {
         h('div', { class: 'stepper' },
           h('button', { type: 'button', text: '−', onclick: () => setCount(pid, i, n - 1) }), h('b', { text: n }),
           h('button', { type: 'button', text: '+', onclick: () => setCount(pid, i, n + 1) })))),
-      s.gold && !goldOk() && h('div', { class: 'group-foot', text: 'Gold sticker: it can only be traded during a Golden Blitz event.' }),
+      s.gold && h('div', { class: 'group-foot', text: tradeable(s) ? '★ Gold sticker: a trade is planned on a Golden Blitz day that features it.' : '★ Gold sticker: it can only be traded during a Golden Blitz that features it. Schedule one in Trade → Golden Blitz.' }),
       others.length > 0 && h('div', { class: 'group-title' }, h('span', { text: 'Your other accounts' })),
       others.length > 0 && h('div', { class: 'group' }, others.map(q => {
         const qn = countsOf(q.id)[i] || 0;
@@ -387,10 +502,7 @@ function openSticker(i, pid) {
               : canGive ? h('button', { class: 'mini-btn blue', text: 'Send it', onclick: () => plan(pid, q.id) }) : null);
       })));
   };
-  const plan = async (from, to) => {
-    try { await X.S.be.createTrades([{ album_id: ALBUM.id, sticker: i, from_profile: from, to_profile: to }]); await X.refresh(); notify(`Trade planned: ${s.name}`, { app: ALBUM.name, icon: s.art, type: 'ok' }); }
-    catch (e) { alertBox({ title: 'Could not plan the trade', message: e.message }); }
-  };
+  const plan = (from, to) => planTrades([{ album_id: ALBUM.id, sticker: i, from_profile: from, to_profile: to }]);
   const sh = openSheet({ title: 'Sticker', body, right: h('button', { class: 'link-btn', text: 'Done', onclick: () => sh.close() }), onClose: () => { live.delete(draw); X.S.live.delete(draw); } });
   live.add(draw); X.S.live.add(draw);
   draw();
@@ -401,27 +513,196 @@ function tradeRow(t, pid) {
   const s = STICKERS[t.sticker];
   if (!s) return null;
   const from = acct(t.from_profile), to = acct(t.to_profile);
-  const incoming = t.to_profile === pid;
-  const status = t.status === 'done' ? 'Finished' : t.status === 'sent' ? 'Sent · waiting' : 'Planned';
-  return h('div', { class: 'row trade ' + t.status },
+  const incoming = pid ? t.to_profile === pid : false;
+  const status = t.status === 'done' ? 'Finished ' + relTime(t.updated_at) : t.status === 'sent' ? 'Sent ' + relTime(t.sent_at || t.updated_at) : isOverdue(t) ? 'Missed ' + dayLabel(t.plan_date).replace(/^Overdue · /, '') : 'Planned';
+  return h('div', { class: 'row trade ' + t.status + (isOverdue(t) ? ' overdue' : '') },
     h('img', { class: 'tr-art', src: s.art, alt: '' }),
     h('div', { class: 'grow' },
       h('div', { class: 'title', text: s.name + (s.gold ? ' ★' : '') }),
       h('div', { class: 'sub' }, h('b', { text: acctName(from) }), ' → ', h('b', { text: acctName(to) }), ` · ${status}`)),
-    t.status === 'planned' && h('button', { class: 'mini-btn blue', text: incoming ? 'Got it' : 'Sent', title: incoming ? 'Mark received' : 'Mark sent', onclick: () => incoming ? finishTrade(t) : X.S.be.updateTrade(t.id, { status: 'sent' }).then(() => X.refresh()) }),
+    t.status === 'planned' && h('button', { class: 'mini-btn blue', text: incoming ? 'Got it' : 'Sent', title: incoming ? 'Mark received' : 'Mark sent', onclick: () => incoming ? finishTrade(t) : markSent(t) }),
     t.status === 'sent' && h('button', { class: 'mini-btn green', text: 'Received', onclick: () => finishTrade(t) }),
     t.status !== 'done' && h('button', { class: 'mini-btn', text: '✕', title: 'Cancel this trade', onclick: async () => { await X.S.be.deleteTrades([t.id]); X.refresh(); } }));
 }
+// the game's daily limits, checked when you send for real (planned trades already count)
+async function limitsOk(t) {
+  const k = today(), u = usage(k);
+  const sends = u.of(t.from_profile).sent + 1, gets = u.of(t.to_profile).got + 1;
+  const s = STICKERS[t.sticker];
+  const msgs = [];
+  if (sends > sendLimit()) msgs.push(`${acctName(acct(t.from_profile))} already sent ${sends - 1} sticker${sends - 1 === 1 ? '' : 's'} today (limit ${sendLimit()}).`);
+  if (gets > RECEIVE_CAP) msgs.push(`${acctName(acct(t.to_profile))} already received ${gets - 1} today (limit ${RECEIVE_CAP}): MONOPOLY GO! won't deliver more until ${resetText()}.`);
+  if (s.gold && !sendableOn(s, k)) msgs.push(`${s.name} is a gold sticker and no Golden Blitz featuring it is on today.`);
+  if (!msgs.length) return true;
+  return confirmBox('Over the daily limit?', msgs.join(' ') + ' Mark it anyway?', 'Mark anyway', true);
+}
+async function markSent(t) {
+  if (!await limitsOk(t)) return;
+  try { await X.S.be.updateTrade(t.id, { status: 'sent', sent_at: new Date().toISOString() }); await X.refresh(); }
+  catch (e) { alertBox({ title: 'Could not update the trade', message: schemaHint(e) }); }
+}
 // finished: one copy moves from the giver's album to the receiver's
 async function finishTrade(t) {
+  if (t.status === 'planned' && !await limitsOk(t)) return;
   const fc = countsOf(t.from_profile), tc = countsOf(t.to_profile);
   try {
     if (fc) setCount(t.from_profile, t.sticker, Math.max(0, (fc[t.sticker] || 0) - 1), { quiet: true });
     setCount(t.to_profile, t.sticker, ((tc && tc[t.sticker]) || 0) + 1);
-    await X.S.be.updateTrade(t.id, { status: 'done' });
+    await X.S.be.updateTrade(t.id, t.sent_at ? { status: 'done' } : { status: 'done', sent_at: new Date().toISOString() });
     await X.refresh();
     notify(`${STICKERS[t.sticker].name} moved to ${acctName(acct(t.to_profile))}`, { app: ALBUM.name, icon: STICKERS[t.sticker].art, type: 'ok' });
   } catch (e) { alertBox({ title: 'Could not finish the trade', message: e.message }); }
+}
+
+// ── small helpers for the Trade tab ──
+const acctOrder = pid => { const i = withAlbum().findIndex(p => p.id === pid); return i < 0 ? 999 : i; };
+const meter = (icon, n, max, title) => h('span', { class: 'meter' + (n >= max ? ' full' : n ? ' some' : ''), title, style: `--p:${Math.min(1, n / max)}` },
+  h('span', { text: icon }), h('b', { text: `${n}/${max}` }));
+async function setLimit() {
+  const v = await X.promptBox('Sends per day', `How many stickers each account can send in one trading day (it resets at 3:00 AM Eastern). Receiving is always capped at ${RECEIVE_CAP} a day.`,
+    { value: String(sendLimit()), placeholder: '5', ok: 'Save', max: 2 });
+  if (v == null) return;
+  const n = parseInt(v, 10);
+  if (!(n >= 1 && n <= 99)) { alertBox({ title: 'Pick 1–99', message: 'Sends per day must be a number from 1 to 99.' }); return; }
+  X.prefs.tradeLimits = { ...(X.prefs.tradeLimits || {}), send: n }; X.savePrefs(); redrawAll();
+}
+const chipRow = (items, cur, onPick) => h('div', { class: 'chips wrap pl-chips' }, items.map(it => h('button', { type: 'button', class: 'chip' + (String(it.v) === String(cur) ? ' on' : ''), disabled: !!it.disabled, onclick: () => onPick(it.v) },
+  it.avatar || null, h('span', { text: it.label }))));
+
+// ════════════════════════════════════════════════════════════════
+//  Smart planner: a day-by-day plan for all your accounts
+// ════════════════════════════════════════════════════════════════
+export function openPlanner(pid, preset = {}) {
+  const o = Object.assign({ strategy: 'global', focus: 'all', span: 7, focusPid: pid, blitz: '' }, X.prefs.planner || {}, preset);
+  if (!acct(o.focusPid) || !countsOf(o.focusPid)) o.focusPid = pid;
+  const body = h('div');
+  let result = null;
+  const save = () => { X.prefs.planner = { strategy: o.strategy, focus: o.focus, span: o.span, focusPid: o.focusPid, blitz: o.blitz }; X.savePrefs(); };
+  const pick = (key, v) => { o[key] = v; result = null; save(); draw(); };
+  const draw = () => {
+    const accts = withAlbum();
+    const upcoming = blitzes().filter(b => new Date(b.end) > Date.now());
+    if (o.blitz && !upcoming.some(b => b.id === o.blitz)) o.blitz = '';
+    setKids(body,
+      h('div', { class: 'pl-hero' }, h('div', { class: 'pl-ic', text: '✨' }),
+        h('div', { class: 'grow' }, h('b', { text: 'Smart planner' }),
+          h('p', { text: `Plays your albums forward day by day (days reset 3:00 AM ET) and fills needs from spares: at most ${sendLimit()} sends and ${RECEIVE_CAP} receives per account a day. Trades you already planned count first; gold only on Golden Blitz days.` }))),
+      accts.length < 2 ? h('div', { class: 'alb-empty' }, h('div', { class: 'big', text: '🤝' }), h('b', { text: 'Needs 2 accounts with albums' }), h('p', { text: 'Pull or fill in a second account\'s album, then plan trades between them.' })) : [
+        h('div', { class: 'group-title' }, h('span', { text: 'Strategy' })),
+        h('div', { class: 'pl-strats' }, STRATEGIES.map(st => h('button', { type: 'button', class: 'pl-strat' + (o.strategy === st.v ? ' on' : ''), onclick: () => pick('strategy', st.v) },
+          h('b', { text: st.label }), h('small', { text: st.sub })))),
+        o.strategy === 'focus' && [h('div', { class: 'group-title' }, h('span', { text: 'Rally around' })),
+          chipRow(accts.map(p => ({ v: p.id, label: acctName(p), avatar: X.avatarEl(p, 20) })), o.focusPid, v => pick('focusPid', v))],
+        h('div', { class: 'group-title' }, h('span', { text: 'Sticker focus' })),
+        chipRow(FOCUS, o.focus, v => pick('focus', v)),
+        o.focus === 'gold' && (upcoming.length
+          ? [h('div', { class: 'group-title' }, h('span', { text: 'Which Golden Blitz' })),
+            chipRow([{ v: '', label: 'Every scheduled blitz' }, ...upcoming.map(b => ({ v: b.id, label: blitzLabel(b) }))], o.blitz, v => pick('blitz', v))]
+          : h('div', { class: 'alb-note pl-warn' }, 'No Golden Blitz scheduled: gold stickers can only be planned on a blitz day. ',
+            h('button', { class: 'link-btn', text: 'Schedule one', onclick: () => openBlitz() }))),
+        h('div', { class: 'group-title' }, h('span', { text: 'Plan ahead' })),
+        chipRow(SPANS, o.span, v => pick('span', v)),
+        h('div', { class: 'group' }, h('div', { class: 'row' }, h('div', { class: 'row-icon', style: 'background:var(--blue)', text: '📤' }),
+          h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Sends per account a day' }), h('div', { class: 'sub', text: `Receives: ${RECEIVE_CAP} a day (fixed)` })),
+          stepper(sendLimit(), 1, 99, v => { X.prefs.tradeLimits = { ...(X.prefs.tradeLimits || {}), send: v }; X.savePrefs(); result = null; }))),
+        h('button', { class: 'btn pl-go', text: result ? '↻ Plan again' : '✨ Make a plan', onclick: () => {
+          result = smartPlan({ accounts: accts, counts: id => countsOf(id), strategy: o.strategy, focusPid: o.focusPid, focus: o.focus, span: o.span, blitz: o.blitz });
+          draw();
+          body.querySelector('.pl-result')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        } }),
+        result && h('div', { class: 'pl-result' }, preview(result))]);
+  };
+  function preview(r) {
+    if (!r.total) return h('div', { class: 'alb-empty' }, h('div', { class: 'big', text: '🤷' }), h('b', { text: 'No new trades found' }),
+      h('p', { text: `${r.held ? `${r.held} open trade${r.held > 1 ? 's' : ''} already count. ` : ''}No spare can fill a need within the daily limits in this window. Try another strategy, focus or a longer span.` }));
+    return [
+      h('div', { class: 'pl-sum' }, h('b', { text: `${r.total} trade${r.total > 1 ? 's' : ''} over ${r.days.length} day${r.days.length > 1 ? 's' : ''}` }),
+        r.closes ? h('span', { text: ` · completes ${r.closes} set${r.closes > 1 ? 's' : ''} 🏁` }) : null),
+      h('button', { class: 'btn green', text: `Add all ${r.total} to my plan`, onclick: async e => {
+        e.target.disabled = true;
+        const n = await planTrades(r.rows.map(x => ({ ...x })));
+        if (n) { result = null; s.close(); X.prefs.albumTab = 'trade'; X.savePrefs(); redrawAll(); } else e.target.disabled = false;
+      } }),
+      ...r.days.map(d => {
+        const senders = [];
+        for (const t of d.trades) { let g = senders.find(x => x.from === t.from_profile); if (!g) senders.push(g = { from: t.from_profile, list: [] }); g.list.push(t); }
+        return h('div', { class: 'pl-day' },
+          h('div', { class: 'day-h' + (d.key === today() ? ' today' : '') }, h('b', { text: dayLabel(d.key, { long: true }) }),
+            h('span', { text: `${d.trades.length} new${d.existing ? ` · ${d.existing} already planned` : ''}` })),
+          d.closes.length > 0 && h('div', { class: 'pl-closes', text: '🏁 ' + d.closes.map(c => `${acctName(acct(c.pid))}: ${c.set.name}`).join(' · ') }),
+          senders.map(g => h('div', { class: 'pl-sender' },
+            h('div', { class: 'pl-sender-h' }, X.avatarEl(acct(g.from), 22), h('b', { text: acctName(acct(g.from)) }), h('span', { text: `sends ${g.list.length}` })),
+            h('div', { class: 'pl-thumbs' }, g.list.map(t => h('div', { class: 'pl-th' + (STICKERS[t.sticker].gold ? ' gold' : '') },
+              h('img', { src: STICKERS[t.sticker].art, alt: STICKERS[t.sticker].name, title: STICKERS[t.sticker].name }),
+              h('small', { text: '→ ' + acctName(acct(t.to_profile)) })))))));
+      }),
+    ];
+  }
+  const s = openSheet({ title: 'Smart planner', full: true, right: h('button', { class: 'link-btn', text: 'Done', onclick: () => s.close() }), body,
+    onClose: () => X.S.live.delete(draw) });
+  X.S.live.add(draw);
+  draw();
+}
+
+// ════════════════════════════════════════════════════════════════
+//  Golden Blitz: schedule each blitz with the 2 gold stickers it features
+// ════════════════════════════════════════════════════════════════
+export function openBlitz() {
+  const golds = STICKERS.filter(s => s.gold);
+  const body = h('div');
+  const nextHour = () => { const d = new Date(Date.now() + 36e5); d.setMinutes(0, 0, 0); return d; };
+  const local = d => new Date(d.getTime() - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
+  const form = { start: local(nextHour()), hours: 2, stickers: [] };
+  const draw = () => {
+    const list = blitzes().filter(b => new Date(b.end) > Date.now() - 864e5);
+    const startIn = h('input', { type: 'datetime-local', value: form.start, onchange: e => { form.start = e.target.value; } });
+    setKids(body,
+      h('div', { class: 'pl-hero gold' }, h('div', { class: 'pl-ic', text: '★' }),
+        h('div', { class: 'grow' }, h('b', { text: 'Golden Blitz' }),
+          h('p', { text: 'For a short time, gold stickers can be sent. Add each blitz with when it runs and the 2 gold stickers it features: iGo plans those gold trades on that day only, and reminds you when it starts.' }))),
+      list.length > 0 && h('div', { class: 'group-title' }, h('span', { text: 'Scheduled' })),
+      list.length > 0 && h('div', { class: 'group' }, list.map(b => {
+        const on = new Date(b.start) <= Date.now() && new Date(b.end) > Date.now(), over = new Date(b.end) <= Date.now();
+        return h('div', { class: 'row bz-row' + (on ? ' on' : '') + (over ? ' over' : '') },
+          h('div', { class: 'bz-thumbs' }, (b.stickers || []).length ? b.stickers.map(i => h('img', { src: STICKERS[i].art, alt: '' })) : h('span', { class: 'bz-any', text: '★' })),
+          h('div', { class: 'grow' },
+            h('div', { class: 'title', text: (on ? '● On now · ' : over ? 'Ended · ' : '') + ((b.stickers || []).map(i => STICKERS[i]?.name).join(' & ') || 'Any gold sticker') }),
+            h('div', { class: 'sub', text: `${new Date(b.start).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })} → ${new Date(b.end).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` })),
+          !over && h('button', { class: 'mini-btn green', text: 'Plan', title: 'Plan gold trades for this blitz', onclick: () => { s.close(); openPlanner(curPid(), { focus: 'gold', blitz: b.id }); } }),
+          h('button', { class: 'mini-btn', text: '✕', title: 'Remove', onclick: () => { saveBlitzes(blitzes().filter(x => x.id !== b.id)); draw(); redrawAll(); } }));
+      })),
+      h('div', { class: 'group-title' }, h('span', { text: 'Add a Golden Blitz' })),
+      h('div', { class: 'group' },
+        h('div', { class: 'row' }, h('div', { class: 'grow title', text: 'Starts' }), startIn),
+        h('div', { class: 'row' }, h('div', { class: 'grow title', text: 'Lasts' }),
+          h('div', { class: 'chips' }, [1, 2, 4, 8, 24].map(n => h('button', { type: 'button', class: 'chip' + (form.hours === n ? ' on' : ''), text: n + 'h', onclick: () => { form.hours = n; draw(); } }))))),
+      h('div', { class: 'group-title' }, h('span', { text: `Featured gold stickers (${form.stickers.length}/2)` }),
+        form.stickers.length > 0 && h('button', { class: 'link-btn', style: 'font-size:13px', text: 'Clear', onclick: () => { form.stickers = []; draw(); } })),
+      h('div', { class: 'mini-grid bz-pick' }, golds.map(g => {
+        const on = form.stickers.includes(g.i);
+        const spare = withAlbum().filter(p => (countsOf(p.id)[g.i] || 0) > 1).length, need = withAlbum().filter(p => !(countsOf(p.id)[g.i] > 0)).length;
+        const el = stickerCard(g, 1, { mini: true, badge: h('div', { class: 'stk-tag', text: `${spare}🔁 ${need}❔` }), onclick: () => {
+          if (on) form.stickers = form.stickers.filter(i => i !== g.i);
+          else if (form.stickers.length < 2) form.stickers = [...form.stickers, g.i];
+          else form.stickers = [form.stickers[1], g.i];
+          draw();
+        } });
+        if (on) el.classList.add('picked');
+        return el;
+      })),
+      h('div', { class: 'alb-note', text: '🔁 = your accounts with a spare · ❔ = your accounts missing it. Pick none to allow every gold sticker.' }),
+      h('button', { class: 'btn', text: 'Add this Golden Blitz', onclick: () => {
+        const st = new Date(form.start);
+        if (isNaN(st)) { alertBox({ title: 'When does it start?', message: 'Pick the start date and time.' }); return; }
+        const b = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), start: st.toISOString(), end: new Date(st.getTime() + form.hours * 36e5).toISOString(), stickers: form.stickers.slice(0, 2) };
+        saveBlitzes([...blitzes(), b]);
+        form.stickers = [];
+        notify('Golden Blitz scheduled: ' + blitzLabel(b), { app: ALBUM.name, icon: ALBUM.icon, type: 'ok', ms: 4500 });
+        draw(); redrawAll();
+      } }));
+  };
+  const s = openSheet({ title: 'Golden Blitz', full: true, right: h('button', { class: 'link-btn', text: 'Done', onclick: () => s.close() }), body });
+  draw();
 }
 
 // needs + extras as text for trading groups
