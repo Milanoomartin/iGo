@@ -613,6 +613,8 @@ textarea.notes { width: 100%; border: 0; outline: 0; background: transparent; re
 .icon-pick .up { display: grid; place-items: center; background: var(--cell-2); font-size: 26px; color: var(--label-2); }
 .icon-pick button.on { transform: scale(1.06); box-shadow: 0 0 0 3px var(--sheet), 0 0 0 5px var(--blue); }
 .icon-pick button:active { transform: scale(.9); }
+.icon-pick + .group-foot { margin-top: 8px; }
+a.row { color: inherit; text-decoration: none; }
 .preview-list { max-height: 260px; overflow-y: auto; }
 .pv { display: flex; gap: 10px; align-items: center; padding: 8px 12px; animation: rise .35s var(--spring) both; }
 .pv + .pv { border-top: .5px solid var(--sep); }

@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex">
+  <meta name="theme-color" content="#000000">
+  <title>Install iGo</title>
+  <link rel="icon" href="../assets/icons/favicon.png">
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; background: #000; color: #fff; font: 16px/1.45 -apple-system, system-ui, "Segoe UI", sans-serif; padding: max(24px, env(safe-area-inset-top)) 20px max(24px, env(safe-area-inset-bottom)); }
+    main { width: 100%; max-width: 380px; text-align: center; }
+    img { width: 116px; height: 116px; border-radius: 26px; }
+    h1 { margin: 16px 0 2px; font-size: 28px; }
+    .meta { color: #a1a1a8; font-size: 14px; margin: 0 0 22px; overflow-wrap: anywhere; }
+    .btn { display: block; width: 100%; padding: 15px; border-radius: 14px; background: #0a84ff; color: #fff; font-size: 17px; font-weight: 600; text-decoration: none; }
+    .btn:focus-visible { outline: 3px solid #fff; outline-offset: 3px; }
+    .box { margin-top: 18px; padding: 14px 16px; border-radius: 14px; background: #1c1c1e; text-align: left; font-size: 14.5px; color: #d6d6db; }
+    .box b { color: #fff; }
+    .box p { margin: 0 0 10px; } .box p:last-child { margin: 0; }
+    .box ol { margin: 0; padding-left: 20px; } .box li { margin-bottom: 7px; } .box li:last-child { margin: 0; }
+    .box a { color: #4da3ff; }
+    .btn.second { margin-top: 10px; background: #2c2c2e; }
+    .warn { color: #ffb340; }
+  </style>
+</head>
+<body>
+  <main>
+    <img src="../assets/icons/apple-touch-icon.png" alt="">
+    <h1 id="name">iGo</h1>
+    <p class="meta" id="meta" role="status">Looking for the latest build…</p>
+    <div id="body"></div>
+  </main>
+  <script>
+    const $ = id => document.getElementById(id);
+    const el = (tag, props, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
+    const box = (...lines) => el('div', { className: 'box' }, ...lines.map(l => Array.isArray(l) ? el('p', {}, el('b', { textContent: l[0] + ' ' }), l[1]) : el('p', { textContent: l })));
+    const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+    const link = (text, href) => el('a', { textContent: text, href, target: '_blank', rel: 'noopener' });
+    const steps = (title, ...items) => el('div', { className: 'box' }, el('p', {}, el('b', { textContent: title })), el('ol', {}, ...items.map(i => el('li', {}, ...[].concat(i)))));
+
+    // free Apple ID: SideStore on the iPhone signs and installs the app
+    function free(app) {
+      const ipa = new URL(app.file, location.href).href, source = new URL('source.json', location.href).href;
+      const download = el('a', { className: 'btn second', textContent: 'Download the IPA file', href: ipa });
+      const setup = steps('First time only: get SideStore (needs a Windows PC once)',
+        ['On the iPhone, install ', link('LocalDevVPN', 'https://apps.apple.com/app/localdevvpn/id6755608044'), ', open it and connect.'],
+        ['On the PC, install iTunes and ', link('iloader', 'https://iloader.app'), '. Plug in the iPhone and tap Trust.'],
+        ['In iloader, sign in with your Apple ID, pick the iPhone and choose Install SideStore (Stable).'],
+        ['On the iPhone: Settings → General → VPN & Device Management → trust your Apple ID. Then Privacy & Security → Developer Mode → on.'],
+        ['Open SideStore, sign in with the same Apple ID, and tap “7 DAYS” next to SideStore in My Apps.'],
+        ['Come back to this page and tap the button.']);
+      if (isIOS) {
+        $('body').append(
+          el('a', { className: 'btn', textContent: `Get ${app.name} in SideStore`, href: 'sidestore://source?url=' + source }),
+          download,
+          steps('With SideStore installed', 'Connect LocalDevVPN on Wi-Fi.', `Tap the blue button and add the ${app.name} source.`, `In SideStore, open ${app.name} and install it.`),
+          setup);
+      } else {
+        $('body').append(box(`Open this page in Safari on your iPhone to install ${app.name}.`), setup, download);
+      }
+      $('body').append(box(['Every 7 days', 'the free signature runs out. SideStore renews it on the iPhone, with LocalDevVPN connected on Wi-Fi. If it does run out, renew it in SideStore and iGo opens again.']));
+    }
+
+    (async () => {
+      let app;
+      try {
+        const r = await fetch('app.json?t=' + Date.now(), { cache: 'no-store' });
+        if (r.status === 404) {
+          $('meta').textContent = 'No build yet';
+          $('body').append(box('The install button appears here after the first build. The steps are in the README, under “iGo as an iPhone app”.'));
+          return;
+        }
+        if (!r.ok) throw new Error(r.status);
+        app = await r.json();
+      } catch {
+        $('meta').textContent = 'Could not load the build. Check your connection and reload.';
+        return;
+      }
+      $('name').textContent = app.name;
+      $('meta').textContent = `Version ${app.version} (${app.build}) · ${(app.size / 1048576).toFixed(1)} MB · ${new Date(app.built).toLocaleDateString()}`;
+      if (!app.signed) { free(app); return; }
+      const expires = new Date(app.expires + 'T00:00:00'), days = Math.floor((expires - Date.now()) / 864e5);
+      if (days < 0) {
+        $('body').append(box(`This build's signature expired on ${expires.toLocaleDateString()}. Update the provisioning profile and build it again.`));
+        return;
+      }
+      if (isIOS) {
+        const manifest = new URL('manifest.plist?b=' + app.build, location.href).href;
+        $('body').append(
+          el('a', { className: 'btn', textContent: `Install ${app.name}`, href: 'itms-services://?action=download-manifest&url=' + encodeURIComponent(manifest) }),
+          box(['After you tap Install:', 'go to the Home Screen. The icon fills in as it downloads.'],
+              ['“Unable to install”?', 'This iPhone isn’t in the provisioning profile. Add its UDID, update the profile and build again.'],
+              ['Asks for Developer Mode?', 'Settings → Privacy & Security → Developer Mode, turn it on and restart.']));
+      } else {
+        $('body').append(box('Open this page in Safari on your iPhone to install.'));
+      }
+      const until = el('p', { className: 'meta' + (days < 30 ? ' warn' : ''), textContent: `Works until ${expires.toLocaleDateString()}` });
+      until.style.marginTop = '16px';
+      $('body').append(until);
+    })();
+  </script>
+</body>
+</html>

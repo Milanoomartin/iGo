@@ -3,6 +3,7 @@
 // iGo counts down, rings an alarm when one is ready and can put reminders in your calendar.
 import { h, setKids, openSheet, alertBox, notify, toggle, relTime, fmtDate } from './ui.js';
 import { tradeAlarms, tradeIcsEvents } from './trading.js';
+import { brand } from './branding.js';
 
 let X = null; // { S, prefs, savePrefs, appById, avatarEl, needsSchema, refresh, promptBox, playReady }
 export function initRewards(ctx) { X = ctx; startTicker(); }
@@ -72,11 +73,11 @@ document.addEventListener('pointerdown', () => { try { audio = audio || new (win
 const FIRED_KEY = 'igo_alarm_fired_v1';
 const fired = new Set((() => { try { return JSON.parse(localStorage.getItem(FIRED_KEY)) || []; } catch { return []; } })());
 function ring(msg, title, tag) {
-  notify(msg, { app: title, icon: 'assets/icons/tycoon-cheer.webp', type: 'ok', ms: 8000 });
+  notify(msg, { app: title, icon: brand.icon, type: 'ok', ms: 8000 });
   if (alarms().sound) chime();
   if (navigator.vibrate && navigator.userActivation?.hasBeenActive !== false) navigator.vibrate([120, 80, 120]);
   if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {
-    try { new Notification('iGo · ' + title, { body: msg, icon: 'assets/icons/tycoon-cheer.webp', tag }); } catch { /* */ }
+    try { new Notification('iGo · ' + title, { body: msg, icon: brand.icon, tag }); } catch { /* */ }
   }
 }
 function checkAlarms() {

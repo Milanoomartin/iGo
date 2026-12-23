@@ -11,6 +11,8 @@ import { readImportFiles } from './importer.js';
 import { initAlbum, openAlbum, albumWidget, mergePending, acctName } from './album.js';
 import { initRewards, openRewards, rewardsWidget } from './rewards.js';
 import { ALBUM, albumStats, TOTAL } from './album-data.js';
+import { brand, applyBrand, validIcon, DEFAULT_ICON } from './branding.js';
+import { native, APP_SCHEME } from './native.js';
 const GIF = 'assets/loading-dice.gif';
 const PRESETS = [
   { key: 'tycoon-cheer', src: 'assets/icons/tycoon-cheer.webp' },
@@ -40,6 +42,7 @@ const prefs = Object.assign({
 }, (() => { try { return JSON.parse(localStorage.getItem(PREF_KEY)) || {}; } catch { return {}; } })());
 if (prefs.nameBase === 'Tycoon') prefs.nameBase = IGO_CONFIG.nameBase; // old default
 const savePrefs = () => localStorage.setItem(PREF_KEY, JSON.stringify(prefs));
+applyBrand(prefs.appIcon);
 
 // ── State ───────────────────────────────────────────────────────
 const S = {
@@ -109,7 +112,7 @@ function playReady() {
 const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const shortcutName = a => (prefs.openTemplate || 'Open {name}').replace(/\{name\}/g, a.name);
 // If the Shortcut doesn't exist yet, Shortcuts sends you back to iGo (x-error) and iGo shows how to make it.
-const backUrl = a => `${location.origin}${location.pathname}#open-setup=${encodeURIComponent(a.id)}`;
+const backUrl = a => native ? `${APP_SCHEME}://open-setup/${encodeURIComponent(a.id)}` : `${location.origin}${location.pathname}#open-setup=${encodeURIComponent(a.id)}`;
 const openUrlFor = a => (a.open_url && /^[a-z][a-z0-9+.-]*:/i.test(a.open_url) && !/^(javascript|data|vbscript):/i.test(a.open_url) ? a.open_url
   : `shortcuts://x-callback-url/run-shortcut?name=${encodeURIComponent(shortcutName(a))}&input=text&text=${encodeURIComponent(a.name)}&x-error=${encodeURIComponent(backUrl(a))}`);
 // Only an app you confirmed ("I've made it") goes straight to Shortcuts; every other one shows the setup first.
@@ -290,7 +293,7 @@ async function boot() {
 // ── Updates ─────────────────────────────────────────────────────
 const APP_FILES = ['./', 'index.html', 'manifest.webmanifest', 'css/igo.css',
   'js/app.js', 'js/backend.js', 'js/gen.js', 'js/ui.js', 'js/config.js', 'js/version.js', 'js/importer.js',
-  'js/album.js', 'js/album-data.js', 'js/rewards.js', 'js/trading.js'];
+  'js/album.js', 'js/album-data.js', 'js/rewards.js', 'js/trading.js', 'js/branding.js', 'js/native.js'];
 let updateOffered = '';
 async function checkForUpdate() {
   try {
@@ -384,7 +387,7 @@ function showLock() {
     h('div', { class: 'lock-note', style: 'opacity:.6', text: `iGo ${VERSION}` }));
 
   const lock = h('div', { class: 'lock', id: 'lock' }, dateEl, timeEl,
-    h('div', { class: 'lock-brand' }, h('img', { src: PRESETS[0].src, alt: '' }), 'iGo'), card);
+    h('div', { class: 'lock-brand' }, h('img', { src: brand.icon, 'data-brand': true, alt: '' }), 'iGo'), card);
   lock._clock = clock;
   stage.replaceChildren(lock);
 }
@@ -409,6 +412,8 @@ function googleLogo() {
 
 async function enterHome(user) {
   S.user = user;
+  const saved = user.user_metadata?.igo_icon; // the icon chosen on any of your devices
+  if (saved !== undefined && saved !== (prefs.appIcon || '')) { prefs.appIcon = validIcon(saved) ? saved : ''; savePrefs(); applyBrand(prefs.appIcon); }
   const lock = $('#lock');
   if (lock) {
     clearInterval(lock._clock);
@@ -2360,7 +2365,7 @@ function openSettings() {
   body.append(
     h('div', { class: 'big-title', text: 'Settings' }),
     h('div', { class: 'group' }, h('div', { class: 'row' },
-      h('img', { src: PRESETS[0].src, alt: '', style: 'width:54px;height:54px;border-radius:50%;object-fit:cover' }),
+      h('img', { src: brand.icon, 'data-brand': true, alt: '', style: 'width:54px;height:54px;border-radius:12px;object-fit:cover' }),
       h('div', { class: 'grow' }, h('div', { class: 'title', style: 'font-weight:600', text: S.user.email || 'Signed in' }),
         h('div', { class: 'sub', text: `${S.apps.length} apps · ${S.be.demo ? 'Demo mode: only saved in this browser' : 'Synced to your database'}` }),
         !S.be.demo && h('div', { class: 'sub', text: `Account ID ${accountCode(S.user.id)} · ${signInMethod(S.user)}` })))),
@@ -2381,6 +2386,18 @@ function openSettings() {
         h('b', { text: VERSION, style: 'font-variant-numeric:tabular-nums' }))),
     linksBox,
     groupsBox,
+
+    h('div', { class: 'group-title', text: 'iGo icon and iPhone app' }),
+    h('div', { class: 'group' },
+      h('div', { class: 'row tap', onclick: openAppIconSheet },
+        h('img', { class: 'row-icon', src: brand.icon, 'data-brand': true, alt: '', style: 'object-fit:cover' }),
+        h('div', { class: 'grow' }, h('div', { class: 'title', text: 'iGo icon' }), h('div', { class: 'sub', text: 'Choose one or upload your own' })),
+        h('span', { class: 'chev', text: '›' })),
+      h('a', { class: 'row tap', href: 'install/', target: '_blank', rel: 'noopener' },
+        h('div', { class: 'row-icon', style: 'background:var(--green)', text: '⬇' }),
+        h('div', { class: 'grow' }, h('div', { class: 'title', text: native ? 'Update the iPhone app' : 'Install iGo as an iPhone app' }),
+          h('div', { class: 'sub', text: native ? `You have app version ${native.version}` : 'Opens the install page' })),
+        h('span', { class: 'chev', text: '›' }))),
 
     h('div', { class: 'group-title', text: 'Defaults for new apps' }),
     h('div', { class: 'group' },
@@ -2431,6 +2448,62 @@ function openSettings() {
   const s = openSheet({ full: true, right: h('button', { class: 'link-btn', text: 'Done', onclick: () => s.close() }), body, onClose: () => S.live.delete(renderGroups) });
   S.live.add(renderGroups);
   renderLinks();
+}
+
+// ════════════════════════════════════════════════════════════════
+//  iGo's own icon
+// ════════════════════════════════════════════════════════════════
+// https://name.github.io/repo/ → that repository's build page (null on another address)
+function buildPageUrl() {
+  const m = /^([\w-]+)\.github\.io$/.exec(location.hostname);
+  if (!m) return null;
+  const repo = location.pathname.split('/').filter(Boolean)[0] || `${m[1]}.github.io`;
+  return `https://github.com/${m[1]}/${encodeURIComponent(repo)}/actions/workflows/iphone-app.yml`;
+}
+function openAppIconSheet() {
+  let busy = false;
+  const big = h('img', { class: 'icon-big', src: brand.icon, 'data-brand': true, alt: 'Current iGo icon' });
+  const row = h('div', { class: 'icon-pick' }), link = h('div');
+  const fileInput = h('input', { type: 'file', accept: 'image/*', class: 'hidden', onchange: () => { const f = fileInput.files[0]; fileInput.value = ''; if (f) pick(() => S.be.uploadAppIcon(f)); } });
+  async function pick(getUrl) {
+    if (busy) return;
+    busy = true; draw();
+    try {
+      const url = await getUrl();
+      await S.be.saveAppIcon(url);
+      prefs.appIcon = url;
+      if (url) prefs.appIcons = [url, ...(prefs.appIcons || []).filter(u => u !== url)].slice(0, 6);
+      savePrefs();
+      applyBrand(url);
+      notify('iGo icon changed', { type: 'ok' });
+    } catch (e) { alertBox({ title: 'Could not change the icon', message: e.message }); }
+    busy = false; draw();
+  }
+  function draw() {
+    const cur = prefs.appIcon || '';
+    const opt = (src, on, label, onclick) => h('button', { type: 'button', class: on ? 'on' : '', title: label, 'aria-label': label, disabled: busy, onclick }, h('img', { src, alt: '' }));
+    setKids(row,
+      opt(DEFAULT_ICON, !cur, 'iGo default', () => pick(async () => '')),
+      (prefs.appIcons || []).map(u => opt(u, u === cur, 'Uploaded icon', () => pick(async () => u))),
+      h('button', { type: 'button', title: 'Upload your own', 'aria-label': 'Upload your own', disabled: busy, onclick: () => fileInput.click() }, h('div', { class: 'up' }, busy ? h('div', { class: 'spinner' }) : '＋')),
+      fileInput);
+    const build = buildPageUrl();
+    setKids(link, /^https:/.test(cur) && [
+      h('div', { class: 'group-title', text: 'Use it for everyone and the iPhone app' }),
+      h('div', { class: 'group' },
+        h('div', { class: 'row tap', onclick: async () => notify(await copyText(cur) ? 'Icon link copied' : 'Copy failed', { type: 'ok' }) },
+          h('div', { class: 'row-icon', style: 'background:var(--blue)', text: '⧉' }),
+          h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Copy icon link' }), h('div', { class: 'sub', text: 'Paste it as “New icon” when you run the build' }))),
+        build && h('a', { class: 'row tap', href: build, target: '_blank', rel: 'noopener' },
+          h('div', { class: 'row-icon', style: 'background:var(--purple)', text: '⚙︎' }),
+          h('div', { class: 'grow' }, h('div', { class: 'title', text: 'Open the build page' }), h('div', { class: 'sub', text: 'Run workflow → New icon → Run workflow' })),
+          h('span', { class: 'chev', text: '›' }))),
+      h('div', { class: 'group-foot', text: 'An installed app’s icon is part of the app, so the iPhone app needs a new build and a reinstall to show it.' })]);
+  }
+  draw();
+  const s = openSheet({ title: 'iGo icon', right: h('button', { class: 'link-btn', text: 'Done', onclick: () => s.close() }),
+    body: h('div', {}, h('div', { class: 'icon-preview' }, big), row,
+      h('div', { class: 'group-foot', text: 'Changes the logo in iGo and the browser tab right away. An iGo icon already on your Home Screen keeps its old picture: remove it and use Share → Add to Home Screen again.' }), link) });
 }
 
 // ════════════════════════════════════════════════════════════════

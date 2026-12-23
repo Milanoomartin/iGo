@@ -2,6 +2,8 @@
 // (and fakes a companion that "signs" queued apps so the queue can be tried out).
 
 import { IGO_CONFIG } from './config.js';
+import { native, nativeAuth, APP_SCHEME } from './native.js';
+import { squareIcon } from './branding.js';
 
 const ACTIVE = ['queued', 'signing'];
 const nowIso = () => new Date().toISOString();
@@ -283,6 +285,8 @@ class DemoBackend {
   async listBuilds() { return this.db.builds.slice().sort((a, b) => b.uploaded_at.localeCompare(a.uploaded_at)).slice(0, 30); }
 
   async uploadIcon(file) { return blobToDataUrl(await resizeIcon(file, 160)); }
+  async uploadAppIcon(file) { return blobToDataUrl(await squareIcon(file, 256)); }
+  async saveAppIcon() {}
 
   async createLink(label) {
     const key = randomHex(24);
@@ -348,7 +352,16 @@ class SupaBackend {
     const data = this.ok(await this.sb.auth.signUp({ email, password, options: { emailRedirectTo: this.redirect() } }));
     return { needsConfirm: !data.session };
   }
-  async google() { this.ok(await this.sb.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: this.redirect() } })); }
+  async google() {
+    if (!native) { this.ok(await this.sb.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: this.redirect() } })); return; }
+    // inside the iPhone app: sign in on iOS's own sheet, then finish here with the code it returns
+    const { url } = this.ok(await this.sb.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: `${APP_SCHEME}://auth`, skipBrowserRedirect: true } }));
+    const back = await nativeAuth(url);
+    if (!back) return; // sheet closed
+    const q = new URL(back).searchParams;
+    if (!q.get('code')) throw new Error(q.get('error_description') || q.get('error') || 'Google did not finish the sign-in.');
+    this.ok(await this.sb.auth.exchangeCodeForSession(q.get('code')));
+  }
   async resetPassword(email) { this.ok(await this.sb.auth.resetPasswordForEmail(email, { redirectTo: this.redirect() })); }
   async signOut() { await this.sb.auth.signOut(); }
 
@@ -445,6 +458,14 @@ class SupaBackend {
     this.ok(await this.sb.storage.from('icons').upload(path, blob, { contentType: blob.type, upsert: false }));
     return this.sb.storage.from('icons').getPublicUrl(path).data.publicUrl;
   }
+  // iGo's own icon: a full-size square, remembered on the account so your other devices use it too
+  async uploadAppIcon(file) {
+    const user = await this.getUser();
+    const path = `${user.id}/igo-${uuid()}.jpg`;
+    this.ok(await this.sb.storage.from('icons').upload(path, await squareIcon(file), { contentType: 'image/jpeg', upsert: false }));
+    return this.sb.storage.from('icons').getPublicUrl(path).data.publicUrl;
+  }
+  async saveAppIcon(url) { this.ok(await this.sb.auth.updateUser({ data: { igo_icon: url } })); }
 
   async createLink(label) {
     const key = randomHex(32);

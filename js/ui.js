@@ -1,5 +1,7 @@
 // Small UI toolkit: element builder, sheets, alerts, banners, confetti, segmented controls, switches.
 
+import { brand } from './branding.js';
+
 export const $ = (s, r = document) => r.querySelector(s);
 
 export function h(tag, props = {}, ...children) {
@@ -105,7 +107,7 @@ export const confirmBox = (title, message, okText = 'OK', destructive = false) =
   alertBox({ title, message, buttons: [{ text: 'Cancel', value: false }, { text: okText, value: true, bold: true, destructive }] });
 
 // ── Notification banners ───────────────────────────────────────
-export function notify(msg, { app = 'iGo', icon = 'assets/icons/tycoon-cheer.webp', type = '', ms = 3200 } = {}) {
+export function notify(msg, { app = 'iGo', icon = brand.icon, type = '', ms = 3200 } = {}) {
   const layer = $('.notif-layer');
   if (!layer) return;
   const n = h('div', { class: 'notif ' + type }, h('img', { src: icon, alt: '' }),
